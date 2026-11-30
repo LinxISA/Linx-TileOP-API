@@ -143,7 +143,10 @@ extern "C" void select(D&d,const D&p,const D&t,const D&f) {TSEL(d,p,t,f);}
         self.assertNotIn('poison', operations[0])
         # Three input Tile loads (mask/true/false), no old destination load;
         # payload plus both runtime dimensions are published to the result.
-        self.assertEqual(len(re.findall(r' = load <', result.stdout)), 3)
+        loads = len(re.findall(r' = load <', result.stdout))
+        transports = len(re.findall(
+            r' = (?:tail )?call <[^\n]*@llvm\.linx\.blk\.tload', result.stdout))
+        self.assertEqual(loads + transports, 3, result.stdout)
         shape_stores = re.findall(
             r'call void @llvm\.linx\.scalar\.store\(ptr ([^,]+), i64 [^,]+, i32 4, i32 1\)',
             result.stdout)
