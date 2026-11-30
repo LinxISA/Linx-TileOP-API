@@ -1354,12 +1354,14 @@ public:
   int RowMaskInternal;
   int ColMaskInternal;
 
-  template <typename TileLike>
-  __attribute__((always_inline)) void SetValidShape(const TileLike &source) {
-    const int rows = source.GetValidRow();
-    const int columns = source.GetValidCol();
+  __attribute__((always_inline)) void SetValidShape(int rows, int columns) {
     if constexpr (ValidRow == DYNAMIC) RowMaskInternal = rows;
     if constexpr (ValidCol == DYNAMIC) ColMaskInternal = columns;
+  }
+
+  template <typename TileLike>
+  __attribute__((always_inline)) void SetValidShape(const TileLike &source) {
+    SetValidShape(source.GetValidRow(), source.GetValidCol());
   }
 
   template <int RowMask = ValidRow>
@@ -2548,6 +2550,10 @@ public:
   // exposed for const sources; the non-const path keeps the same carrier.
   __attribute__((always_inline)) decltype(auto) data() { return SourceValue.data(); }
   __attribute__((always_inline)) decltype(auto) data() const { return SourceValue.data(); }
+
+  __attribute__((always_inline)) void SetValidShape(int rows, int columns) {
+    SourceValue.SetValidShape(rows, columns);
+  }
 
   template <typename TileLike>
   __attribute__((always_inline)) void SetValidShape(const TileLike &source) {
