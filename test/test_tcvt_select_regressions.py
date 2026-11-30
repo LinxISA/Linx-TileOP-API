@@ -240,40 +240,144 @@ void forbidden(S &s, D &d) {{ TCVT(d,s); }}
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn('Illegal TCVT datatype pair: HiF4X2', result.stdout)
 
-    def test_column_arg_cube_uses_u32_cell_width(self):
+    def test_column_arg_cube_width_and_downstream_store(self):
+        body = ''
+        cases = []
         for op in ('TCOLARGMAX', 'TCOLARGMIN'):
-            for layout, rows, source_cols, result_cols, valid in (
-                    ('CubeM16', 16, 4, 2, 2), ('CubeM32', 32, 4, 2, 2),
-                    ('CubeM16', 16, 4, 2, 1), ('CubeM32', 32, 4, 1, 1)):
-                with self.subTest(op=op, layout=layout, valid=valid):
-                    body = f'''
-using S = Tile<Location::Vec, __half, {rows}, {source_cols},
-               BLayout::{layout}, {rows}, {valid}>;
-using D = Tile<Location::Vec, uint32_t, 1, {result_cols},
-               BLayout::{layout}, 1, {valid}>;
-static_assert(S::PhysicalCols == {source_cols});
-static_assert(D::PhysicalCols == {result_cols});
-extern "C" void reduce(S &s, D &d) {{ {op}(d,s); }}
+            for layout, rows, dtype, source_cols, result_cols, valid in (
+                    ('CubeM16', 16, '__half', 4, 2, 2),
+                    ('CubeM16', 16, '__half', 4, 2, 1),
+                    ('CubeM32', 32, '__half', 4, 2, 2),
+                    ('CubeM32', 32, '__half', 4, 1, 1),
+                    ('CubeM16', 16, 'uint8_t', 8, 2, 2),
+                    ('CubeM32', 32, 'uint8_t', 4, 2, 2),
+                    ('CubeM16', 16, 'float', 4, 2, 2),
+                    ('CubeM32', 32, 'float', 4, 2, 2)):
+                name = f'reduce_{len(cases)}'
+                cases.append((name, op, rows, source_cols, valid))
+                body += f'''
+extern "C" void {name}(
+    Tile<Location::Vec, {dtype}, {rows}, {source_cols},
+         BLayout::{layout}, {rows}, {valid}> &s, uint32_t *out) {{
+  using D = Tile<Location::Vec, uint32_t, 1, {result_cols},
+                 BLayout::{layout}, DYNAMIC, DYNAMIC>;
+  static_assert(D::PhysicalCols == {result_cols});
+  D d;
+  d.RowMaskInternal = 7;
+  d.ColMaskInternal = 1;
+  global_tensor<uint32_t, RowMajor<1, {valid}>> gm(out);
+  {op}(d, s);
+  TSTORE(gm, d);
+}}
 '''
-                    result = self.build(body, '-c', '-o',
-                                        str(self.output / 'column-arg.o'))
-                    self.assertEqual(result.returncode, 0, result.stdout)
-                    self.assertGreater((self.output / 'column-arg.o').stat().st_size, 0)
+        obj = self.output / 'column-arg.o'
+        result = self.build(body, '-c', '-o', str(obj))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        objdump = Path(native.CXX).with_name('llvm-objdump')
+        disassembly = subprocess.run(
+            [str(objdump), '-d', '--no-show-raw-insn', '-M', 'no-tile-macros',
+             str(obj)], check=True, capture_output=True, text=True).stdout
+        functions = dict(re.findall(
+            r'<(reduce_\d+)>:\n(.*?)(?=\n\n|\Z)', disassembly, re.DOTALL))
+        for name, op, rows, source_cols, valid in cases:
+            with self.subTest(name=name, op=op, rows=rows, valid=valid):
+                reduction, store = functions[name].split('BSTART.TSTORE', 1)
+                self.assertIn(op, reduction)
+                self.assertRegex(reduction, rf'\b{valid},\s*->lb0')
+                self.assertRegex(reduction, rf'\b{rows},\s*->lb1')
+                self.assertRegex(reduction, rf'\b{source_cols},\s*->lb2')
+                self.assertRegex(store, r'^\s+U32\b')
+                self.assertIn('M162ND' if rows == 16 else 'M322ND', store)
+                if valid == 1:
+                    # Omitted LB0 has the architectural default of one.
+                    self.assertNotIn('->lb0', store)
+                else:
+                    self.assertRegex(store, rf'\b{valid},\s*->lb0')
+
+    def test_column_arg_publishes_dynamic_result_shape(self):
+        body = ''
+        for op in ('TCOLARGMAX', 'TCOLARGMIN'):
+            for vr, vc in (('DYNAMIC', 'DYNAMIC'), ('1', 'DYNAMIC'),
+                           ('DYNAMIC', '2')):
+                body += f'''
+extern "C" int shape_{op}_{vr}_{vc}(
+    Tile<Location::Vec, __half, 16, 4, BLayout::CubeM16, 16, 2> &s) {{
+  Tile<Location::Vec, uint32_t, 1, 2, BLayout::CubeM16, {vr}, {vc}> d;
+  d.RowMaskInternal = 7; d.ColMaskInternal = 1;
+  {op}(d, s);
+  return 100 * d.GetValidRow() + d.GetValidCol();
+}}
+'''
+        result = self.build(body, '-S', '-emit-llvm', '-o', '-')
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.stdout.count('ret i32 102'), 6, result.stdout)
+        self.assertNotIn('ret i32 701', result.stdout)
 
     def test_column_arg_rejects_wrong_valid_or_physical_width(self):
         for op in ('TCOLARGMAX', 'TCOLARGMIN'):
-            for layout, cols, valid, diagnostic in (
-                    ('CubeM16', 2, 1, 'destination valid columns'),
-                    ('CubeM16', 4, 2, 'U32 CELL geometry'),
-                    ('RowMajor', 2, 2, 'destination physical columns')):
+            for layout, rows, cols, valid, diagnostic in (
+                    ('CubeM16', 16, 2, 1, 'destination valid columns'),
+                    ('CubeM16', 16, 4, 2, 'U32 CELL geometry'),
+                    ('CubeM32', 32, 4, 2, 'U32 CELL geometry'),
+                    ('RowMajor', 16, 2, 2, 'destination physical columns')):
                 with self.subTest(op=op, layout=layout, cols=cols, valid=valid):
                     result = self.build(f'''
-using S = Tile<Location::Vec, __half, 16, 4, BLayout::{layout}, 16, 2>;
-using D = Tile<Location::Vec, uint32_t, 1, {cols}, BLayout::{layout}, 1, {valid}>;
-void reduce(S &s, D &d) {{ {op}(d,s); }}
+using S = Tile<Location::Vec, __half, {rows}, 4,
+               BLayout::{layout}, {rows}, 2>;
+using D = Tile<Location::Vec, uint32_t, 1, {cols},
+               BLayout::{layout}, 1, {valid}>;
+void reduce(S &s, D &d) {{ {op}(d, s); }}
 ''', '-fsyntax-only')
                     self.assertNotEqual(result.returncode, 0, result.stdout)
                     self.assertIn(diagnostic, result.stdout)
+
+    def test_column_arg_dynamic_columns_are_checked_before_execution(self):
+        body = ''
+        cases = []
+        for op in ('TCOLARGMAX', 'TCOLARGMIN'):
+            for layout, rows, result_cols, result_valid, columns, legal in (
+                    ('CubeM16', 16, 2, 'DYNAMIC', 1, True),
+                    ('CubeM16', 16, 2, 'DYNAMIC', 2, True),
+                    ('CubeM32', 32, 2, 'DYNAMIC', 2, True),
+                    ('CubeM32', 32, 1, 'DYNAMIC', 1, True),
+                    ('CubeM32', 32, 2, '2', 2, True),
+                    ('CubeM16', 16, 2, 'DYNAMIC', 0, False),
+                    ('CubeM16', 16, 2, 'DYNAMIC', 5, False),
+                    ('CubeM16', 16, 4, 'DYNAMIC', 2, False),
+                    ('CubeM32', 32, 2, 'DYNAMIC', 1, False),
+                    ('CubeM32', 32, 2, '2', 1, False)):
+                name = f'case_{len(cases)}'
+                cases.append((name, op, layout, columns, result_cols, result_valid, legal))
+                body += f'''
+extern "C" int {name}(
+    Tile<Location::Vec, __half, {rows}, 4,
+         BLayout::{layout}, {rows}, 2> &input) {{
+  Tile<Location::Vec, __half, {rows}, 4,
+       BLayout::{layout}, DYNAMIC, DYNAMIC> s;
+  Tile<Location::Vec, uint32_t, 1, {result_cols},
+       BLayout::{layout}, DYNAMIC, {result_valid}> d;
+  s.data() = input.data();
+  s.RowMaskInternal = {rows}; s.ColMaskInternal = {columns};
+  {op}(d, s);
+  return 100 * d.GetValidRow() + d.GetValidCol();
+}}
+'''
+
+        result = self.build(body, '-S', '-emit-llvm', '-o', '-')
+        self.assertEqual(result.returncode, 0, result.stdout)
+        functions = dict(re.findall(
+            r'^define [^\n]*@(case_\d+)\([^\n]*\{\n(.*?)^\}',
+            result.stdout, re.MULTILINE | re.DOTALL))
+        for name, op, layout, columns, result_cols, result_valid, legal in cases:
+            with self.subTest(op=op, layout=layout, columns=columns,
+                              result_cols=result_cols, result_valid=result_valid):
+                ir = functions[name]
+                if legal:
+                    self.assertNotIn('call void @llvm.trap', ir)
+                    self.assertIn(f'ret i32 {100 + columns}', ir)
+                else:
+                    self.assertIn('call void @llvm.trap', ir)
+                    self.assertNotIn('asm sideeffect', ir)
 
     def test_column_arg_requires_u32(self):
         for op in ('TCOLARGMAX', 'TCOLARGMIN'):

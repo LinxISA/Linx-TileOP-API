@@ -345,6 +345,11 @@ class LinxISAV058EngineContractTest(unittest.TestCase):
                               re.S | re.M)
             self.assertIsNotNone(match, op)
             body = match.group(0)
+            if op in ("TCOLARGMAX", "TCOLARGMIN"):
+                opcode = 92 if op == "TCOLARGMAX" else 93
+                self.assertIn(f'pto_column_arg_detail::reduce<{opcode}>', body)
+                body = self.header.split('namespace pto_column_arg_detail {', 1)[1]
+                body = body.split('} // namespace pto_column_arg_detail', 1)[0]
             # TROWSUM additionally carries a session-opening INIT branch
             # (issue #145), so its plain form has five asm blocks.
             expected_blocks = 5 if op == "TROWSUM" else 4
@@ -367,13 +372,17 @@ class LinxISAV058EngineContractTest(unittest.TestCase):
         # require the destination layout to match, so the selector comes from
         # the source. TROWSUM deliberately has no physical destination-layout
         # restriction.
-        for op in ("TCOLMAX", "TCOLARGMIN"):
+        for op in ("TCOLMAX",):
             match = re.search(r'^void ' + op + r'\(.*?\n}\n', self.header,
                               re.S | re.M)
             body = match.group(0)
             self.assertIn('local_layout_code_v<tile_shape_in>', body, op)
             self.assertIn(
                 'destination layout must match the source', body, op)
+        column_arg = self.header.split('namespace pto_column_arg_detail {', 1)[1]
+        column_arg = column_arg.split('} // namespace pto_column_arg_detail', 1)[0]
+        self.assertIn('local_layout_code_v<Src>', column_arg)
+        self.assertIn('destination layout must match the source', column_arg)
         # Expansions derive the geometry from the destination and require both
         # sources to share its layout.
         for op in ("TROWEXPAND", "TCOLEXPANDEXPDIF", "TROWEXPANDADD"):
