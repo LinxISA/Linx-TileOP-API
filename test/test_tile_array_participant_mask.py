@@ -77,7 +77,7 @@ class TileArrayParticipantMaskTest(unittest.TestCase):
             compiler, "-std=c++20", "--target=linx64v5-unknown-linux-musl",
             "-D__linx", "-mlxbc", "-fenable-matrix", "-O2", "-mllvm",
             "-enable-all-vector-as-tilereg=true", "-resource-dir=" + resource,
-            "-mllvm", "-linxv5-enable-generic-element=true",
+
             "-fno-vectorize", "-fno-slp-vectorize", "-Werror=unknown-pragmas",
             "--sysroot=" + sysroot, "-I", str(ROOT / "include"),
         ]
@@ -129,7 +129,9 @@ class TileArrayParticipantMaskTest(unittest.TestCase):
             self.assertRegex(pe0_asm, r"B\.ASSEMBLE\s+1, 0, [^,]+, 0, 1")
             self.assertRegex(pe0_asm, r"B\.ASSEMBLE\s+0, 1,")
             self.assertRegex(pe0_asm, r"BSTART\.TEPL\s+TXOR")
-            self.assertEqual(
+            # Output stores remain present; private carrier transports can
+            # introduce additional TSTORE instructions around helper calls.
+            self.assertGreaterEqual(
                 len(re.findall(r"BSTART(?:\.TLSU\s+|\.)TSTORE\b", pe0_asm)), 2
             )
             default_asm = dumped.stdout[dumped.stdout.index("<assemble_default"):]

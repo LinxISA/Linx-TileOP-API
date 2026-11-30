@@ -2,13 +2,8 @@
 
 ## Availability
 
-This is an explicit TileOP API, **not an element-if-only interface**. It does
-not require a pragma loop or `TPARTELEMENT`. For scalar-style conditionals in
-element loops, use the [Element-if guide](element-if.md); that path constructs
-predicates internally. There is currently no public bridge between its implicit
-masks and `Predicate<Basis>`, and these adapter calls are not supported loop-body
-operations. Sharing ISA predicate concepts does not make the two APIs or their
-supported profiles interchangeable.
+These TileOP adapters take explicit PredicateCell or GPR masks. See the
+[Element region migration guide](element-if.md) for the 0.59 source change.
 
 This is an **unreleased development-branch interface**, not a claim about an
 installed SDK. It requires the matching LLVM compiler changes that introduce

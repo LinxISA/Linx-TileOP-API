@@ -27,10 +27,7 @@ extern "C" void assemble_pe0(const uint32_t *input, uint32_t *output) {
   Leaf selected;
   auto first = parts.part(0);
   TMOV(selected, first);
-  auto &elements = TPARTELEMENT(selected);
-#pragma pto element for
-  for (unsigned element = 0; element < 32; ++element)
-    elements[element] ^= 1u;
+  TXORS(selected, selected, uint32_t{1});
   global_tensor<uint32_t, RowMajor<32, 1>> selected_output(output + 128);
   TSTORE(selected_output, selected);
 }

@@ -42,7 +42,7 @@ ACTIVE_FIXTURES=(
 # Additions to that list then merge without sharing an edited array line.
 ACTIVE_FIXTURES+=(
   ElementDenseF16 ElementRawAssembly ElementHierarchicalAssembly
-  ElementI64 ElementIntegerStorage ElementHierarchicalPragmaAssembly
+  ElementI64 ElementIntegerStorage
 )
 
 # Pre-v0.58 wrapper designs remain available to cpu_sim only and are not part
@@ -57,9 +57,6 @@ run_objects() {
   for testcase in "${ACTIVE_FIXTURES[@]}"; do
     log="$out/$testcase.log"
     fixture_opts="${CC_OPTS:-}"
-    if [[ "$testcase" == Element* ]]; then
-      fixture_opts+=" -mllvm -linxv5-enable-generic-element=true"
-    fi
     if CC_OPTS="$fixture_opts" "$MAKE_CMD" --no-print-directory --silent TESTCASE="$testcase" object \
          >"$log" 2>&1; then
       echo "PASS object: $testcase"

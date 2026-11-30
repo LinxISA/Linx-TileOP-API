@@ -86,8 +86,7 @@ install:
 		echo '#define PTO_TILEOP_API_HAS_LOCAL_B_KN_FIX 1'; \
 		echo '#define PTO_TILEOP_API_HAS_TEXPDIF 1'; \
 		echo '#define PTO_TILEOP_API_HAS_ELEMENT_TILE 1'; \
-		echo '#define PTO_TILEOP_API_HAS_ELEMENT_VIEW_METADATA 1'; \
-		echo '#define PTO_TILEOP_API_HAS_TYPED_ELEMENT_VIEWS 1'; \
+		echo '#define PTO_TILEOP_API_ELEMENT_REGIONS_REMOVED 1'; \
 		echo '#define PTO_TILEOP_API_HAS_SCALAR_SHAREABILITY 1'; \
 		echo '#define PTO_TILEOP_API_HAS_LEGACY_SIMT_CONTRACT 1'; \
 		echo '#define PTO_TILEOP_API_HAS_BF16X2_BITS 1'; \
@@ -105,7 +104,6 @@ install:
 		echo '#define PTO_TILEOP_API_HAS_TCI64 1'; \
 		echo '#define PTO_TILEOP_API_HAS_INTEGER_ELEMENT_STORAGE_1024 1'; \
 		echo '#define PTO_TILEOP_API_HAS_I32_ELEMENT_STORAGE_2048 1'; \
-		echo '#define PTO_TILEOP_API_HAS_NORM_U32_ELEMENT_VIEW_V2 1'; \
 		echo '#endif'; \
 	} > $(INSTALL_DIR)/common/pto_tileop_api_revision.hpp
 	@echo "Installation complete. Now you can use #include <$(LIBNAME)/header.h>"
