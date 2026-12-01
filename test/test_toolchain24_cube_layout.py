@@ -37,15 +37,27 @@ class CubeLayoutTest(unittest.TestCase):
                             "llvm-objdump"), "-d",
                         "--disassembler-options=no-tile-macros", str(obj),
                     ], text=True)
-                    expected = "CUBE_M16" if rows == 16 else "CUBE_M32"
-                    attributes = re.findall(r"B\.DATR[^\n]*", text)
-                    attributes = [line for line in attributes if expected in line]
-                    self.assertEqual(len(attributes), 4, text)
-                    self.assertTrue(all(expected in line for line in attributes), text)
-                    comparisons = [line for line in attributes
-                                   if mode in line or
-                                   (mode == "EQ" and "Zero" in line)]
-                    self.assertEqual(len(comparisons), 2, text)
+                    bundles = re.findall(
+                        r'BSTART\.TEPL\s+(TCMP|TCMPS|TSEL)\b'
+                        r'([^\n]*\n(?:(?![^\n]*BSTART)[^\n]*\n)*)', text)
+                    self.assertEqual(
+                        [op for op, _ in bundles],
+                        ['TCMP', 'TSEL', 'TCMPS', 'TSEL'], text)
+                    for op, bundle in bundles:
+                        attributes = re.findall(r'B\.DATR[^\n]*', bundle)
+                        if op == 'TSEL':
+                            # TSEL infers layout from the numeric sources and
+                            # uses Null padding with no attribute record.
+                            self.assertEqual(attributes, [], f'{op}{bundle}')
+                            continue
+                        # TCMP/TCMPS inherit the CUBE source descriptor.
+                        # The disassembler may omit EQ as the default mode.
+                        self.assertEqual(len(attributes), 1, f'{op}{bundle}')
+                        match = re.fullmatch(
+                            r'B\.DATR\s+NORM\.normal, Zero(?:, (EQ|NE|LT|LE|GT|GE))?\s*',
+                            attributes[0])
+                        self.assertIsNotNone(match, f'{op}{bundle}')
+                        self.assertEqual(match[1] or 'EQ', mode, f'{op}{bundle}')
 
 
 if __name__ == "__main__":

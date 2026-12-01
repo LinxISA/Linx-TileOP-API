@@ -112,21 +112,28 @@ mask 是 `1, 2, 4, 8, 12, 14, 15`；位序为 `bit = 3 - PE`，所以 PE0-only
 写作 `8`（`1000`）。同一次 INIT/MIDDLE/LAST assembly 生命周期中的所有
 `B.IOT` 都携带相同 mask。
 
-显式非默认 mask 的 writer 应放在 `PTO_PE_DOMAIN(mask)` 标记的函数中。该宏
-要求编译器提供 `__LINX_PTO_PE_DOMAIN__`；旧编译器会把调用诊断为 unavailable，
-不会静默忽略域信息。当前非默认 mask 只开放给 raw `TMOV` writer，其他仍按
-默认 mask 定义的 TileArray destination overload 会在类型检查时拒绝该 slot。
+非默认 mask 由 `TileArray` 类型直接传给 raw `TMOV` writer，不需要函数注解。
+该 mask 仅控制 writer，不会改写相邻 `TLOAD`、`TSTORE`、element-for 或其他
+Tile 操作。调用者负责 PE 选择和同步；helper 用普通模板参数逐级传递同一
+mask，并在最终操作上显式指定。当前非默认 mask 只开放给 raw `TMOV` writer，
+其他仍按默认 mask 定义的 TileArray destination overload 会在类型检查时拒绝该 slot。
 
 ```cpp
-PTO_PE_DOMAIN(8)
-void assemble_pe0(ElementTile<uint32_t, 32> (&parts)[4]) {
-  TileArray<ElementTile<uint32_t, 32>, 1, 4, 8> outputs;
+template<unsigned PE_MASK>
+__attribute__((always_inline))
+auto assemble_parts(ElementTile<uint32_t, 32> (&parts)[4]) {
+  TileArray<ElementTile<uint32_t, 32>, 1, 4, PE_MASK> outputs;
   for (int i = 0; i < 4; ++i)
     TMOV(outputs[0][i], parts[i]);
-  auto parent = TASSEMBLY<ElementTile<uint32_t, 128>>(std::move(outputs));
-  // 在本函数域内继续消费或写回 parent。
+  return TASSEMBLY<ElementTile<uint32_t, 128>>(std::move(outputs));
 }
+// PE0: auto parent = assemble_parts<8>(parts);
+// parts 的 producer 和 parent 的 consumer 也须显式使用 mask=8。
 ```
+
+完整的显式 mask load / writer / store helper 示例见
+`test/tileop_api/src/TileArrayParticipantMask.cpp`。这里的 load/store helper
+显式发出 ISA mask；不能用默认 mask 的普通 transport 调用替代。
 
 同一规则可以逐级组成更大的闭合 parent。每一级先完成自己的
 `INIT -> MIDDLE* -> LAST`，`TASSEMBLY` 返回的完整 `ElementTile` 才能作为下一
