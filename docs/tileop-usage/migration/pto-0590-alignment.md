@@ -73,8 +73,9 @@ resource overlay 装入当前 checkout 头。它是定向验证版本，并非�
 
 - #415 的 worker 启动、每 PE 私有栈、PE0 共享初始化、共同 generation-zero SYNC、
   异常退出和重启依赖 compiler-rt/platform；TileOP 头与 hosted adapter 不构成完整启动 ABI 验收。
-- LLVM b19 缺少 `__LINX_PTO_PE_DOMAIN__` 且拒绝既有 TileArray `.reuse` transport。
-  前次 participant-mask 为 3/6 通过，原始 `1153ea6` 基线也复现同样失败；本次保留实现与检查。
+- LLVM b19 拒绝既有 TileArray `.reuse` transport。历史 participant-mask gate
+  的 3/6 结果包含已移除的函数注解检查，不能代表当前显式 PE_MASK 接口的验证结果。
+  当前 producer、writer 和 consumer 通过 helper 模板参数显式传递 mask。
 - 前次完整 frontend gate 在旧 RangeAssemble fixture 的 OPEN parent 对象生成失败，原始基线可复现。
 - 前次完整 negatives 为 168 通过、12 失败：10 个 pack/unpack 动态 control 实际生成 trap 而脚本只查语法拒绝，
   一个未定义的 U8 目的负例（当前 API 合法）与一个旧诊断匹配。此次不改动这些既有行为或宣称完整回归通过。
