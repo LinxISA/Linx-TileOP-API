@@ -2,11 +2,19 @@
 
 本文说明本地 `0.59` 的四 PE 软件调用链。规范依据为 [需求 #360](https://github.com/PTO-ISA/pto-spec/issues/360)、[SYNC.CORE PR #373](https://github.com/PTO-ISA/pto-spec/pull/373)、[启动 ABI PR #415](https://github.com/PTO-ISA/pto-spec/pull/415)。对齐时读取的远程 pto-spec main 为 `7573753b99d9e9ffa750a0adf637eec014056f1a`；最终语义由 `asl/scalar/sys/SYNC.CORE.asl`、`asl/arch/state/core-synchronization.asl`、`asl/arch/memory-model/gm-obligations.asl` 和 `asl/arch/state/kernel-lifecycle.asl` 的 ASL/NDF 定义。
 
+本文的显式 Scalar 共享要求适用于 [LLVM PR #191](https://github.com/LinxISA/llvm-project/pull/191)
+对应的默认 Private 工具链。旧工具链可能仍自动推导 IntraCore；升级要求见
+[Scalar GM shareability](scalar-shareability.md)。文末的历史验证记录不代表新契约已完成运行验收。
+
 ## 1. 平台建立一次 invocation
 
 一个 Core 同时只允许一个 active invocation。launcher 在旧 invocation 已结束且不可撤销请求已经静止后，创建新的身份，将 PE0、PE1、PE2、PE3 的 PC 设置到**同一个 runtime entry**。每个 PE 独立执行，以 `get_thread_idx()` / `__builtin_linx_get_thread_idx()` 读取自己的 ID；底层是 `THREAD_ID` 系统寄存器 `0x26`。
 
 进入 C/C++ 前，平台必须给每个 PE 建立独立、有效的 SP、私有存储、TLS/TP 和启动参数。四个栈及 TLS 区域不能相互覆盖，也不能覆盖 PE0 正在初始化的数据。descriptor 以及其 `state[4]`、`result[4]`、`error` 必须由 launcher 分配、初始化并在启动前发布，生命周期覆盖所有在途请求及结束回调。只创建宿主线程、设置 PE mask 或执行 SYNC 都不会创建架构 PE 上下文。
+
+目标侧 launcher、worker 和回调对这些共享字段的 Scalar 读写必须显式使用 IntraCore
+接口，并满足相同 Core 的域身份规则；普通指针访问默认 Private。若由宿主或设备 backend
+初始化，平台必须建立对应的发布与可见性，不能只靠宿主普通内存写入假定发布完成。
 
 目前共享 descriptor 的平台 ABI 是 `pto_runtime_group_context`：32 字节，magic=`0x50544f47`，version=1，participant_count=4，三个指针的偏移分别为 8、16、24。它不是 ISA 规定的数值 ABI，也不承载 invocation ID；平台在 descriptor 之外关联身份。descriptor、私有区和启动绑定在 invocation 期间不能被并发替换。
 
@@ -51,7 +59,14 @@ PE0 成功后与 workers 到达 worker runtime 内的同一静态 `SYNC.CORE`。
 
 musl group 平台必须提供符合 musl 内部 TCB、DTV、TLS image、locale、canary 和宿主服务约定的四套私有状态；“非零 TP”不是充分条件。已有 Linx musl 原子操作仍有历史 stub，因此不能据此宣称 pthread、并发 libc 服务已验收。静态 PIE 的自重定位发生在 CRT shared 初始化之前，目前明确拒绝多 PE，worker 在 relocation 写入前 trap；需要专门 loader 后才能支持。动态加载器及 Linux 实际设备启动尚无四 PE 运行验收。
 
-`-mlinx-runtime-intra-abi` 用于统一运行时库构建，显式断言其直接/间接调用遵守 IntraCore scalar GM ABI。它使构造函数指针和 libc 外部调用具有调用点合同；不能用它掩盖不匹配的库。默认编译仍拒绝无合同的外部或间接内存调用。
+采用 PR #191 后，未标注的外部函数、间接调用和 runtime helper 使用普通 Private ABI。
+`-mlinx-runtime-intra-abi` 仅作为兼容选项接受，不再注入任何共享调用合同。
+compiler-rt 的 group worker 对共享 descriptor、state/result/error 使用显式 IntraCore
+访问，callback 使用普通 Private 调用 ABI；每个 callback 必须显式指定自身共享访问的域。
+musl、构造函数、process/invocation 初始化钩子和平台 launcher 中依赖旧自动转换的共享
+访问也必须迁移，并与调用方重新构建。PE0 准备供其他 PE 或 Tile 消费的数据时，应使用
+scoped store/copy/atomic 接口或显式共享函数实现，随后满足启动发布与同步要求。
+仅增加函数声明属性或保留旧编译选项不能使旧库实现满足新契约。
 
 ## 3. 协作加载与 Shared publication
 
@@ -88,9 +103,13 @@ consume_completed_partitions(pe);
 SYNC_CORE();                 // 全部消费者完成后，才进入下一轮覆盖
 ```
 
-上述是控制流程示意；`produce/consume` 的调用声明还须具有相匹配的 scalar shareability 合同。不要在 `if (pe == 0)` 内单独调用 SYNC，也不要让不同 PE 用不同循环次数到达屏障。
+上述是控制流程示意；`produce/consume` 可使用普通 Private 调用 ABI，并在实现中显式
+指定共享 Scalar 访问的域。若选择显式共享函数属性，其声明、实现及内存调用合同必须
+匹配。Tile/IndexedGenerated 请求固定为 IntraCore，与其交互的 Scalar 初始化和读取
+即使由同一 PE 发出也必须显式使用 IntraCore。不要在 `if (pe == 0)` 内单独调用 SYNC，
+也不要让不同 PE 用不同循环次数到达屏障。
 
-release 必须等待四个实际 arrival 和之前相关的 GM obligations，包含未发射的 TLSU、其生产者及已发射请求，提供跨参与者 RW→RW 顺序。volatile、编译器 memory clobber、本地 fence、ready flag、时间延迟都不能替代它。worker 中的 volatile state/result 只记录结果，跨 PE 的可见性依靠真实 SYNC。具体请求完成、保留 release、LR/SC reservation 失效与 interrupt/restart 由硬件/模型保证，软件轮询不能补出这些语义。
+release 必须等待四个实际 arrival 和之前相关的 GM obligations，包含未发射的 TLSU、其生产者及已发射请求，提供跨参与者 RW→RW 顺序。volatile、编译器 memory clobber、本地 fence、ready flag、时间延迟都不能替代它。worker 对 state/result 的访问需要显式 IntraCore，跨 PE 的顺序与可见性还依赖真实 SYNC；volatile 或 SYNC 都不会把普通 Private 访问改为共享访问。具体请求完成、保留 release、LR/SC reservation 失效与 interrupt/restart 由硬件/模型保证，软件轮询不能补出这些语义。
 
 ## 5. Shared 复用
 
@@ -119,6 +138,9 @@ Linux 新启动路径通过 `pto_runtime_group_finish(context, invocation, statu
 验证层次必须分开：API host guard、LLVM IR/MC/对象生成、SSM 四 PE freestanding 运行、完整 musl 运行、Linux 设备启动、跨模型数值 benchmark 和硬件验收不是同一个结论。当前平台缺少的真实 backend 或 hosted 服务不能用 mock、单 PE 重复调用或编码检查冒充。
 
 ### 本地验证记录（2026-11-20）
+
+以下为 PR #191 之前的工具链验证记录。切换默认 Private 工具链后，需先迁移共享访问，
+再重新构建并执行四种启动场景；旧结果不能证明迁移后的 scope、可见性及同步正确。
 
 | 层次 | 结果 |
 | --- | --- |
