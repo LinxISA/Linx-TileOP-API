@@ -64,13 +64,6 @@ inline constexpr int local_layout_code_v =
   ".elseif %c[PEMask] == 15\n" PREFIX "1111" SUFFIX                        \
   ".endif\n"
 
-#if defined(__LINX_PTO_PE_DOMAIN__)
-#define PTO_PE_DOMAIN(Mask) \
-  __attribute__((annotate("pto.pe_domain", Mask), noinline))
-#else
-#define PTO_PE_DOMAIN(Mask) \
-  __attribute__((unavailable("PTO_PE_DOMAIN requires compiler support for __LINX_PTO_PE_DOMAIN__")))
-#endif
 namespace region {
 
 template <typename...>
@@ -731,7 +724,16 @@ auto TASSEMBLY(region::TileArray<SubTile, Rows, Cols, ParticipantMask> &&array) 
                                typename region::TileArray<SubTile, Rows,
                                                           Cols, ParticipantMask>::ParentCarrier>,
                 "TASSEMBLY parent and TileArray carriers must match");
-  result.assignData(array.carrier());
+  // Closing an assembly forwards the register value. Passing the aggregate
+  // carrier through assignData can materialize a byte copy in scalar memory,
+  // which also loses the writers' explicit PE mask.
+  if constexpr (std::is_array_v<
+                    std::remove_reference_t<decltype(result.data())>>) {
+    // The host type shim represents register storage as an ordinary array.
+    result.assignData(array.carrier());
+  } else {
+    result.data() = array.data();
+  }
 #endif
   return result;
 }

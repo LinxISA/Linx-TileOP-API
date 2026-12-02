@@ -19624,184 +19624,166 @@ void TCOLEXPAND(tile_shape_out &dst, tile_shape_in &src) {
   );  }
 }
 
-// TCOLARGMAX: col argmax (DavinciOO ext)
-template <is_tile_data_v tile_shape_out, is_tile_data_v tile_shape_in>
-void TCOLARGMAX(tile_shape_out &dst, tile_shape_in &src) {
-  static_assert(std::is_same_v<typename tile_shape_out::DType, uint32_t>,
-                "TCOLARGMAX destination must use U32 indices");
-  PTO_NO_SUBTILE_VIEW_ASSERT(tile_shape_in);
-  // ASL (SelectedBundleComparisonShapeMatches): B.DIM describes the SOURCE
-  // geometry (ValidCol/ValidRow/Col); LB1 must equal the source valid rows.
-  // The destination is rule-derived: exactly one valid row (1 x N) with the
-  // source column geometry.
-  static_assert(tile_shape_out::ValidRow == DYNAMIC || tile_shape_out::ValidRow == 1,
-                "TCOLARGMAX destination must have exactly one valid row (1 x N)");
-  static_assert(tile_shape_out::ValidCol == DYNAMIC ||
-                    (tile_shape_out::ValidCol == tile_shape_in::ValidCol &&
-                     tile_shape_out::Cols == tile_shape_in::Cols),
-                "TCOLARGMAX destination columns must match the source columns");
-  static_assert(tile_shape_out::BFractal == tile_shape_in::BFractal,
-                "TCOLARGMAX destination layout must match the source "
-                "layout (B.DATR.Layout is shared by both operands)");
-  if constexpr (tile_shape_in::ValidCol > 0 && tile_shape_in::ValidRow > 0) {
-  asm volatile(
-    "BSTART.TEPL 92, %D1\n"
-    PTO_ELEMENTWISE_LAYOUT_ASM
-    "B.DIM zero, %c2, ->lb0\n"
-    "B.DIM zero, %c3, ->lb1\n"
-    "B.DIM zero, %c4, ->lb2\n"
-    "B.IOT %5, mask=1111, last, ->%0<%Z6>\n"
-    ""
-    : "=Tr"(dst.data())
-    : "i"(type_traits<typename tile_shape_in::DType>::TypeCode),
-      "i"(tile_shape_in::ValidCol),
-      "i"(tile_shape_in::ValidRow),
-      "i"(tile_shape_in::Cols),
-      "Tr"(src.data()),
-      "i"(tile_type_traits<typename tile_shape_out::TileDType>::TilesizeCode),
-      [ElemLayout] "i"(local_layout_code_v<tile_shape_in>)
-  );  } else if constexpr (tile_shape_in::ValidCol > 0 && tile_shape_in::ValidRow < 0) {
-  asm volatile(
-    "BSTART.TEPL 92, %D1\n"
-    PTO_ELEMENTWISE_LAYOUT_ASM
-    "B.DIM zero, %c2, ->lb0\n"
-    "B.DIM %[src____dimrow], 0, ->lb1\n"
-    "B.DIM zero, %c4, ->lb2\n"
-    "B.IOT %5, mask=1111, last, ->%0<%Z6>\n"
-    ""
-    : "=Tr"(dst.data())
-    : "i"(type_traits<typename tile_shape_in::DType>::TypeCode),
-      "i"(tile_shape_in::ValidCol),
-      [src____dimrow] "r"(src.GetValidRow()),
-      "i"(tile_shape_in::Cols),
-      "Tr"(src.data()),
-      "i"(tile_type_traits<typename tile_shape_out::TileDType>::TilesizeCode),
-      [ElemLayout] "i"(local_layout_code_v<tile_shape_in>)
-  );  } else if constexpr (tile_shape_in::ValidCol < 0 && tile_shape_in::ValidRow > 0) {
-  asm volatile(
-    "BSTART.TEPL 92, %D1\n"
-    PTO_ELEMENTWISE_LAYOUT_ASM
-    "B.DIM %[src____dimcol], 0, ->lb0\n"
-    "B.DIM zero, %c3, ->lb1\n"
-    "B.DIM zero, %c4, ->lb2\n"
-    "B.IOT %5, mask=1111, last, ->%0<%Z6>\n"
-    ""
-    : "=Tr"(dst.data())
-    : "i"(type_traits<typename tile_shape_in::DType>::TypeCode),
-      [src____dimcol] "r"(src.GetValidCol()),
-      "i"(tile_shape_in::ValidRow),
-      "i"(tile_shape_in::Cols),
-      "Tr"(src.data()),
-      "i"(tile_type_traits<typename tile_shape_out::TileDType>::TilesizeCode),
-      [ElemLayout] "i"(local_layout_code_v<tile_shape_in>)
-  );  } else {
-  asm volatile(
-    "BSTART.TEPL 92, %D1\n"
-    PTO_ELEMENTWISE_LAYOUT_ASM
-    "B.DIM %[src____dimcol], 0, ->lb0\n"
-    "B.DIM %[src____dimrow], 0, ->lb1\n"
-    "B.DIM zero, %c4, ->lb2\n"
-    "B.IOT %5, mask=1111, last, ->%0<%Z6>\n"
-    ""
-    : "=Tr"(dst.data())
-    : "i"(type_traits<typename tile_shape_in::DType>::TypeCode),
-      [src____dimcol] "r"(src.GetValidCol()),
-      [src____dimrow] "r"(src.GetValidRow()),
-      "i"(tile_shape_in::Cols),
-      "Tr"(src.data()),
-      "i"(tile_type_traits<typename tile_shape_out::TileDType>::TilesizeCode),
-      [ElemLayout] "i"(local_layout_code_v<tile_shape_in>)
-  );  }
+namespace pto_column_arg_detail {
+
+template <is_tile_data_v Dst>
+PTO_SHARED_INLINE constexpr int cube_result_width(int columns) {
+  // The public column ARG destination dtype is always U32, including views.
+  constexpr int Cell = Dst::BFractal == BLayout::CubeM16 ? 2 : 1;
+  return ((columns + Cell - 1) / Cell) * Cell;
 }
 
-// TCOLARGMIN: col argmin (DavinciOO ext)
-template <is_tile_data_v tile_shape_out, is_tile_data_v tile_shape_in>
-void TCOLARGMIN(tile_shape_out &dst, tile_shape_in &src) {
-  static_assert(std::is_same_v<typename tile_shape_out::DType, uint32_t>,
+template <int Opcode, is_tile_data_v Dst, is_tile_data_v Src>
+PTO_SHARED_INLINE void reduce(Dst &dst, Src &src) {
+  PTO_NO_SUBTILE_VIEW_ASSERT(Dst);
+  PTO_NO_SUBTILE_VIEW_ASSERT(Src);
+  static_assert(Dst::BFractal == Src::BFractal,
+                "TCOLARG destination layout must match the source layout");
+  static_assert(Dst::ValidRow == DYNAMIC || Dst::ValidRow == 1,
+                "TCOLARG destination must have exactly one valid row");
+  constexpr bool Cube = Dst::BFractal == BLayout::CubeM16 ||
+                        Dst::BFractal == BLayout::CubeM32;
+  // B.DIM describes the source. The output uses one valid row and an
+  // independent U32 CELL width for CUBE, or the source pitch for RowMajor.
+  if constexpr (Src::ValidCol != DYNAMIC && Dst::ValidCol != DYNAMIC)
+    static_assert(Dst::ValidCol == Src::ValidCol,
+                  "TCOLARG destination valid columns must match the source");
+  if constexpr (Src::ValidCol != DYNAMIC)
+    static_assert(Src::ValidCol <= Dst::Cols,
+                  "TCOLARG destination cannot hold the source valid columns");
+  if constexpr (!Cube) {
+    static_assert(Dst::PhysicalCols == Src::PhysicalCols,
+                  "TCOLARG destination physical columns must match the source");
+  } else if constexpr (Src::ValidCol != DYNAMIC || Dst::ValidCol != DYNAMIC) {
+    constexpr int Columns =
+        Src::ValidCol != DYNAMIC ? Src::ValidCol : Dst::ValidCol;
+    static_assert(Dst::PhysicalCols == cube_result_width<Dst>(Columns),
+                  "TCOLARG destination physical columns must match U32 CELL "
+                  "geometry");
+  }
+
+  const int columns = src.GetValidCol();
+  const int rows = src.GetValidRow();
+  if constexpr (Src::ValidCol == DYNAMIC) {
+    if (columns <= 0 || columns > Src::Cols || columns > Dst::Cols) {
+      __builtin_trap();
+      return;
+    }
+    if constexpr (Dst::ValidCol != DYNAMIC) {
+      if (columns != Dst::ValidCol) {
+        __builtin_trap();
+        return;
+      }
+    } else if constexpr (Cube) {
+      if (Dst::PhysicalCols != cube_result_width<Dst>(columns)) {
+        __builtin_trap();
+        return;
+      }
+    }
+  }
+  if constexpr (Src::ValidRow == DYNAMIC) {
+    if (rows <= 0 || rows > Src::Rows) {
+      __builtin_trap();
+      return;
+    }
+  }
+
+  if constexpr (Src::ValidCol > 0 && Src::ValidRow > 0) {
+    asm volatile(
+      "BSTART.TEPL %c[Opcode], %D1\n"
+      PTO_ELEMENTWISE_LAYOUT_ASM
+      "B.DIM zero, %c2, ->lb0\n"
+      "B.DIM zero, %c3, ->lb1\n"
+      "B.DIM zero, %c4, ->lb2\n"
+      "B.IOT %5, mask=1111, last, ->%0<%Z6>\n"
+      ""
+      : "=Tr"(dst.data())
+      : "i"(type_traits<typename Src::DType>::TypeCode),
+        "i"(Src::ValidCol),
+        "i"(Src::ValidRow),
+        "i"(Src::PhysicalCols),
+        "Tr"(src.data()),
+        "i"(tile_type_traits<typename Dst::TileDType>::TilesizeCode),
+        [Opcode] "i"(Opcode),
+        [ElemLayout] "i"(local_layout_code_v<Src>)
+    );
+  } else if constexpr (Src::ValidCol > 0 && Src::ValidRow < 0) {
+    asm volatile(
+      "BSTART.TEPL %c[Opcode], %D1\n"
+      PTO_ELEMENTWISE_LAYOUT_ASM
+      "B.DIM zero, %c2, ->lb0\n"
+      "B.DIM %[src____dimrow], 0, ->lb1\n"
+      "B.DIM zero, %c4, ->lb2\n"
+      "B.IOT %5, mask=1111, last, ->%0<%Z6>\n"
+      ""
+      : "=Tr"(dst.data())
+      : "i"(type_traits<typename Src::DType>::TypeCode),
+        "i"(Src::ValidCol),
+        [src____dimrow] "r"(rows),
+        "i"(Src::PhysicalCols),
+        "Tr"(src.data()),
+        "i"(tile_type_traits<typename Dst::TileDType>::TilesizeCode),
+        [Opcode] "i"(Opcode),
+        [ElemLayout] "i"(local_layout_code_v<Src>)
+    );
+  } else if constexpr (Src::ValidCol < 0 && Src::ValidRow > 0) {
+    asm volatile(
+      "BSTART.TEPL %c[Opcode], %D1\n"
+      PTO_ELEMENTWISE_LAYOUT_ASM
+      "B.DIM %[src____dimcol], 0, ->lb0\n"
+      "B.DIM zero, %c3, ->lb1\n"
+      "B.DIM zero, %c4, ->lb2\n"
+      "B.IOT %5, mask=1111, last, ->%0<%Z6>\n"
+      ""
+      : "=Tr"(dst.data())
+      : "i"(type_traits<typename Src::DType>::TypeCode),
+        [src____dimcol] "r"(columns),
+        "i"(Src::ValidRow),
+        "i"(Src::PhysicalCols),
+        "Tr"(src.data()),
+        "i"(tile_type_traits<typename Dst::TileDType>::TilesizeCode),
+        [Opcode] "i"(Opcode),
+        [ElemLayout] "i"(local_layout_code_v<Src>)
+    );
+  } else {
+    asm volatile(
+      "BSTART.TEPL %c[Opcode], %D1\n"
+      PTO_ELEMENTWISE_LAYOUT_ASM
+      "B.DIM %[src____dimcol], 0, ->lb0\n"
+      "B.DIM %[src____dimrow], 0, ->lb1\n"
+      "B.DIM zero, %c4, ->lb2\n"
+      "B.IOT %5, mask=1111, last, ->%0<%Z6>\n"
+      ""
+      : "=Tr"(dst.data())
+      : "i"(type_traits<typename Src::DType>::TypeCode),
+        [src____dimcol] "r"(columns),
+        [src____dimrow] "r"(rows),
+        "i"(Src::PhysicalCols),
+        "Tr"(src.data()),
+        "i"(tile_type_traits<typename Dst::TileDType>::TilesizeCode),
+        [Opcode] "i"(Opcode),
+        [ElemLayout] "i"(local_layout_code_v<Src>)
+    );
+  }
+
+  if constexpr (Dst::ValidRow == DYNAMIC || Dst::ValidCol == DYNAMIC)
+    dst.SetValidShape(1, columns);
+}
+
+} // namespace pto_column_arg_detail
+
+template <is_tile_data_v Dst, is_tile_data_v Src>
+void TCOLARGMAX(Dst &dst, Src &src) {
+  static_assert(std::is_same_v<typename Dst::DType, uint32_t>,
+                "TCOLARGMAX destination must use U32 indices");
+  pto_column_arg_detail::reduce<92>(dst, src);
+}
+
+template <is_tile_data_v Dst, is_tile_data_v Src>
+void TCOLARGMIN(Dst &dst, Src &src) {
+  static_assert(std::is_same_v<typename Dst::DType, uint32_t>,
                 "TCOLARGMIN destination must use U32 indices");
-  PTO_NO_SUBTILE_VIEW_ASSERT(tile_shape_in);
-  // ASL (SelectedBundleComparisonShapeMatches): B.DIM describes the SOURCE
-  // geometry (ValidCol/ValidRow/Col); LB1 must equal the source valid rows.
-  // The destination is rule-derived: exactly one valid row (1 x N) with the
-  // source column geometry.
-  static_assert(tile_shape_out::ValidRow == DYNAMIC || tile_shape_out::ValidRow == 1,
-                "TCOLARGMIN destination must have exactly one valid row (1 x N)");
-  static_assert(tile_shape_out::ValidCol == DYNAMIC ||
-                    (tile_shape_out::ValidCol == tile_shape_in::ValidCol &&
-                     tile_shape_out::Cols == tile_shape_in::Cols),
-                "TCOLARGMIN destination columns must match the source columns");
-  static_assert(tile_shape_out::BFractal == tile_shape_in::BFractal,
-                "TCOLARGMIN destination layout must match the source "
-                "layout (B.DATR.Layout is shared by both operands)");
-  if constexpr (tile_shape_in::ValidCol > 0 && tile_shape_in::ValidRow > 0) {
-  asm volatile(
-    "BSTART.TEPL 93, %D1\n"
-    PTO_ELEMENTWISE_LAYOUT_ASM
-    "B.DIM zero, %c2, ->lb0\n"
-    "B.DIM zero, %c3, ->lb1\n"
-    "B.DIM zero, %c4, ->lb2\n"
-    "B.IOT %5, mask=1111, last, ->%0<%Z6>\n"
-    ""
-    : "=Tr"(dst.data())
-    : "i"(type_traits<typename tile_shape_in::DType>::TypeCode),
-      "i"(tile_shape_in::ValidCol),
-      "i"(tile_shape_in::ValidRow),
-      "i"(tile_shape_in::Cols),
-      "Tr"(src.data()),
-      "i"(tile_type_traits<typename tile_shape_out::TileDType>::TilesizeCode),
-      [ElemLayout] "i"(local_layout_code_v<tile_shape_in>)
-  );  } else if constexpr (tile_shape_in::ValidCol > 0 && tile_shape_in::ValidRow < 0) {
-  asm volatile(
-    "BSTART.TEPL 93, %D1\n"
-    PTO_ELEMENTWISE_LAYOUT_ASM
-    "B.DIM zero, %c2, ->lb0\n"
-    "B.DIM %[src____dimrow], 0, ->lb1\n"
-    "B.DIM zero, %c4, ->lb2\n"
-    "B.IOT %5, mask=1111, last, ->%0<%Z6>\n"
-    ""
-    : "=Tr"(dst.data())
-    : "i"(type_traits<typename tile_shape_in::DType>::TypeCode),
-      "i"(tile_shape_in::ValidCol),
-      [src____dimrow] "r"(src.GetValidRow()),
-      "i"(tile_shape_in::Cols),
-      "Tr"(src.data()),
-      "i"(tile_type_traits<typename tile_shape_out::TileDType>::TilesizeCode),
-      [ElemLayout] "i"(local_layout_code_v<tile_shape_in>)
-  );  } else if constexpr (tile_shape_in::ValidCol < 0 && tile_shape_in::ValidRow > 0) {
-  asm volatile(
-    "BSTART.TEPL 93, %D1\n"
-    PTO_ELEMENTWISE_LAYOUT_ASM
-    "B.DIM %[src____dimcol], 0, ->lb0\n"
-    "B.DIM zero, %c3, ->lb1\n"
-    "B.DIM zero, %c4, ->lb2\n"
-    "B.IOT %5, mask=1111, last, ->%0<%Z6>\n"
-    ""
-    : "=Tr"(dst.data())
-    : "i"(type_traits<typename tile_shape_in::DType>::TypeCode),
-      [src____dimcol] "r"(src.GetValidCol()),
-      "i"(tile_shape_in::ValidRow),
-      "i"(tile_shape_in::Cols),
-      "Tr"(src.data()),
-      "i"(tile_type_traits<typename tile_shape_out::TileDType>::TilesizeCode),
-      [ElemLayout] "i"(local_layout_code_v<tile_shape_in>)
-  );  } else {
-  asm volatile(
-    "BSTART.TEPL 93, %D1\n"
-    PTO_ELEMENTWISE_LAYOUT_ASM
-    "B.DIM %[src____dimcol], 0, ->lb0\n"
-    "B.DIM %[src____dimrow], 0, ->lb1\n"
-    "B.DIM zero, %c4, ->lb2\n"
-    "B.IOT %5, mask=1111, last, ->%0<%Z6>\n"
-    ""
-    : "=Tr"(dst.data())
-    : "i"(type_traits<typename tile_shape_in::DType>::TypeCode),
-      [src____dimcol] "r"(src.GetValidCol()),
-      [src____dimrow] "r"(src.GetValidRow()),
-      "i"(tile_shape_in::Cols),
-      "Tr"(src.data()),
-      "i"(tile_type_traits<typename tile_shape_out::TileDType>::TilesizeCode),
-      [ElemLayout] "i"(local_layout_code_v<tile_shape_in>)
-  );  }
+  pto_column_arg_detail::reduce<93>(dst, src);
 }
 
 namespace pto_row_expand_user_dims {

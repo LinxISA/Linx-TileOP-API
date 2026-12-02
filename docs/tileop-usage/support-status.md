@@ -72,8 +72,8 @@ static CRT 接入；Linux 提供带 invocation identity 的管理接口，实际
 
 ### 编译器组合的已知限制
 
-LLVM `b19e8c0e184c` 已验证本次新增 API 与范围扩展的对象生成，但并非全部
-既有多 PE 接口的兼容构建：该提交不提供 `__LINX_PTO_PE_DOMAIN__`，也不接受
-既有 TileArray transport 使用的 `.reuse` 语法。修改前 `1153ea6477` 也能复现
-同一组 3 项 native participant-mask 测试失败。多 PE 应用仍需同时具备这些能力的
-LLVM 构建；本仓保留其实现与测试，不以本次范围扩展验证替代多 PE 验收。
+TileArray participant-mask transport 需要支持 `.reuse` 语法的 LLVM 构建。
+LLVM `b19e8c0e184c` 与更早的 `1153ea6477` 均曾在该语法上复现 native
+participant-mask 测试失败。当前接口直接携带显式 PE_MASK；helper 通过模板
+参数传递 mask，最终 producer、writer 和 consumer 分别指定，不依赖函数注解。
+多 PE 应用仍需独立完成 compiler、runtime 与同步行为的验收。

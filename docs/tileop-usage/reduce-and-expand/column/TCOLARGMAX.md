@@ -39,6 +39,18 @@ void TCOLARGMAX(tile_shape_out &dst, tile_shape_in &src);
 shape 为 `1 x C`，输出元素是 U32 语义的行索引；输出 Tile dtype 必须为
 `uint32_t`。
 
+源和目的 Tile 使用相同布局。令 `C = src.GetValidCol()`，目的物理列数按以下规则确定。
+
+| 布局 | U32 目的 Tile 的物理列数 |
+| --- | --- |
+| `BLayout::RowMajor` | 源 Tile 的物理列数，保留源行 pitch |
+| `BLayout::CubeM16` | `align_up(C, 2)` |
+| `BLayout::CubeM32` | `C` |
+
+如果源有效列数是动态值，运行时检查其是否大于零、是否落在两边 Tile 的列范围内，
+以及是否符合目的物理宽度和任何静态目的有效列数。非法值在发出 bundle 前触发 trap。
+成功后，目的的动态有效维度更新为 `1 × C`。
+
 源 Tile 的 allocated capacity 仅需满足通用 Tile allocation 规则；归约操作本身不额外施加 2048-byte 上限。
 
     操作数角色、数据类型组合、容量、PE mask 和 alias 必须符合上方约束；只能使用所选重载声明的操作数形式。
@@ -105,6 +117,20 @@ InputTile src; OutputTile dst;
 TLOAD(src, src_global);
 TCOLARGMAX(dst, src);
 TSTORE(dst_global, dst);
+```
+
+FP16 M16 源有 4 个物理列和 2 个有效列时，U32 结果使用 2 个物理列。
+
+```cpp
+#include <common/pto_tileop.hpp>
+
+using namespace pto;
+using Src = Tile<Location::Vec, __half, 16, 4, BLayout::CubeM16, 16, 2>;
+using Dst = Tile<Location::Vec, uint32_t, 1, 2, BLayout::CubeM16, 1, 2>;
+
+void reduce(Dst &dst, Src &src) {
+  TCOLARGMAX(dst, src);
+}
 ```
 
 涉及标量、索引、scale 或 bias 的操作，请按上方实际重载替换示例参数。
