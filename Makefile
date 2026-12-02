@@ -22,7 +22,7 @@ check: check-sync-proposal
 	python3 test/test_mx_local_scale_contract.py
 	python3 test/test_issue312_bias_macro.py
 	python3 test/test_issue314_row_expand_offset.py
-	python3 test/test_f32_norm_element_view_api.py
+	python3 test/test_element_regions_removed.py
 	python3 test/test_v058_engine_contract.py
 	python3 test/test_pto0585_layout_interfaces.py
 	python3 test/test_issue_272_276_contract.py

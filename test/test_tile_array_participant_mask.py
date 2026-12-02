@@ -16,7 +16,7 @@ FIXTURE = ROOT / "test/tileop_api/src/TileArrayParticipantMask.cpp"
 
 class TileArrayParticipantMaskTest(unittest.TestCase):
     def host_compile(self, declaration, accepts):
-        compiler = os.environ.get("CXX") or shutil.which("c++")
+        compiler = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("c++")
         self.assertIsNotNone(compiler)
         with tempfile.TemporaryDirectory(prefix="tile-array-mask-host-") as work:
             source = Path(work) / "contract.cpp"
@@ -70,9 +70,13 @@ class TileArrayParticipantMaskTest(unittest.TestCase):
     def native_common(self):
         compiler = os.environ.get("LINX_CXX")
         resource = os.environ.get("LINX_RESOURCE_DIR")
+        if compiler and not resource:
+            resource = subprocess.check_output(
+                [compiler, "-print-resource-dir"], text=True
+            ).strip()
         sysroot = os.environ.get("LINX_SYSROOT")
         if not (compiler and resource and sysroot):
-            self.skipTest("set LINX_CXX/LINX_RESOURCE_DIR/LINX_SYSROOT")
+            self.skipTest("set LINX_CXX/LINX_SYSROOT (optional LINX_RESOURCE_DIR)")
         return compiler, [
             compiler, "-std=c++20", "--target=linx64v5-unknown-linux-musl",
             "-D__linx", "-mlxbc", "-fenable-matrix", "-O2", "-mllvm",
@@ -97,7 +101,10 @@ class TileArrayParticipantMaskTest(unittest.TestCase):
             pe0 = pe0[:pe0.index("define dso_local void @assemble_default")]
             self.assertIn("B.ASSEMBLE", pe0)
             self.assertIn("== 8\\0A", pe0)
-            self.assertRegex(pe0, r"i1 false, i32 8, i32 29")
+            # TXORS emits an explicit TEPL bundle, with a separate PE mask.
+            self.assertIn("BSTART.TEPL 40,", pe0)
+            self.assertIn("B.IOT", pe0)
+            self.assertNotIn("llvm.linx.experimental.ew.", pe0)
 
             obj = work / "mask.o"
             result = subprocess.run(

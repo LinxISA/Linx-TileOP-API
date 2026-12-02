@@ -5,12 +5,19 @@
 These TileOP adapters take explicit PredicateCell or GPR masks. See the
 [Element region migration guide](element-if.md) for the 0.59 source change.
 
-This is an **unreleased development-branch interface**, not a claim about an
-installed SDK. It requires the matching LLVM compiler changes that introduce
-`ew_mscatter_add_predicate`; existing MC ExecutionMask support alone is not
-sufficient. Keep the new TileOP headers and matching compiler together. Do not
-replace headers in an older installed SDK before that compiler dependency is
-available.
+The experimental `predicate::atomic_add` overloads (including inversion and
+`IndexedByteRange`) and their `ew_mscatter_add_predicate{,_range}` builtin
+dependencies are retired together with LLVM #196. Remove these calls before
+upgrading the compiler. Ordinary unmasked `MSCATTER_ADD` remains available.
+The unified public ExecutionMask interface, including masked atomic add and
+its range combinations, is under design review in
+[issue #353](https://github.com/LinxISA/Linx-TileOP-API/issues/353).
+This retirement does not introduce a replacement signature. A zero addend
+cannot replace suppression of an inactive atomic memory access.
+
+Deployment order: publish the #349 headers that no longer reference the
+builtins first (they also work with the earlier compiler), then publish LLVM
+#196. Upgrade both components before rebuilding affected callers.
 
 The spec #406 composition/view APIs additionally require matching LLVM
 PredicateCell result-identity propagation. The earlier adapter compiler alone
@@ -23,8 +30,6 @@ Tiles and packed GPR predicates:
 ```cpp
 auto active = pto::predicate::compare_scalar<pto::CmpMode::GE>(values, threshold);
 pto::predicate::scatter(destination, byte_offsets, values, active);
-pto::predicate::atomic_add(destination, byte_offsets, values, active);
-pto::predicate::atomic_add<true>(destination, byte_offsets, values, active);
 ```
 
 ## Complete compile-only example
@@ -41,8 +46,6 @@ void predicate_consumers(Values &values, Offsets &byte_offsets,
                         Global &destination, uint32_t threshold) {
   auto active = predicate::compare_scalar<CmpMode::GE>(values, threshold);
   predicate::scatter(destination, byte_offsets, values, active);
-  predicate::atomic_add(destination, byte_offsets, values, active);
-  predicate::atomic_add<true>(destination, byte_offsets, values, active);
 }
 ```
 
@@ -80,13 +83,6 @@ operand. It does not convert it with TCVT or reinterpret it as an ordinary
 numeric U8 Tile. This follows the executable
 `IndexedTLSUPredicateDescriptorLegal` helper and the contracts in spec #406.
 
-`atomic_add` requires the compiler builtin `ew_mscatter_add_predicate` and
-emits MSCATTER_ADD with a PredicateCell ExecutionMask. `true` inverts the
-execution mask; this is not a new operation-owned atomic mask operand.
-According to `GM_RED_VALUE`, inactive coordinates do not calculate indexed
-addresses, probe memory or enqueue atomic RMWs. Structural legality checks
-still apply. Replacing inactive addends with zero is not equivalent.
-
 `Predicate<Basis>` cannot be default-constructed by callers or imported from
 an arbitrary U8 Tile. Its carrier is intentionally private. GPR selection,
 first-set-bit operations, dynamic valid shapes and cross-call predicate
@@ -101,7 +97,6 @@ auto upper = predicate::compare_scalar<CmpMode::LT>(values, high);
 auto active = predicate::logical_and(lower, upper);
 predicate::select(result, active, true_values, false_values);
 predicate::select_scalar(result, active, true_values, 0u);
-predicate::atomic_add(destination, byte_offsets, values, active);
 ```
 
 `logical_and`, `logical_or` and `logical_xor` use U8 TAND/TOR/TXOR.

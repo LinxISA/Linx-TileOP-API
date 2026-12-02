@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class RemovedElementRegionsTest(unittest.TestCase):
     def test_storage_remains_and_view_calls_are_rejected(self):
-        compiler = os.environ.get("CXX") or shutil.which("c++")
+        compiler = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("c++")
         source = r"""
 #include <common/pto_tile.hpp>
 #include <common/pto_tile_region.hpp>
