@@ -91,6 +91,7 @@ jobs:
           LINX_SYSROOT: ${{ env.TOOLCHAIN_INSTALL_DIR }}/sysroot
           COMPILER_DIR: ${{ env.TOOLCHAIN_INSTALL_DIR }}/bin
           PTO_REQUIRE_SHARED_ND_OBJECT: '1'
+          PTO_CVT_OUTPUT_DIR: ${{ github.workspace }}/gate-results/scalar-cvt
         run: python3 .github/scripts/run-target-checks.py --workers 2 --output ../gate-results
 
       - name: Run DType macro regression with associated APIs
@@ -163,12 +164,69 @@ jobs:
     # Preserve the branch protection check name. Compilation and contract
     # checks must succeed; a skipped or cancelled compile job cannot pass.
     name: Validate jcore/template_asm.hpp
-    needs: compile
+    needs: [compile, scalar-cvt-capability]
     if: always()
     runs-on: ubuntu-24.04
     steps:
       - name: Require all gate checks
         env:
           COMPILE_RESULT: ${{ needs.compile.result }}
+          CAPABILITY_RESULT: ${{ needs.scalar-cvt-capability.result }}
         run: |
           test "$COMPILE_RESULT" = success
+          test "$CAPABILITY_RESULT" = success
+
+  scalar-cvt-capability:
+    name: Scalar conversion versioned SIMT capability
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      LLVM_REPO: https://github.com/LinxISA/llvm-project.git
+      LLVM_REF: "0.59"
+      LLVM_PIN: 78fd9590d758a15287906794a4cbe71b6fc373ef
+      MUSL_PIN: 798f0fb819154d1484113a3c8011655ca7c26754
+      LINUX_PIN: 12342453fa8c0bbcd30493c45eca14ecae852931
+      JEMALLOC_PIN: 4495309cd11cae1a0a2d008c65acd9c410076f06
+      TOOLCHAIN_PROFILE: compile-runtime
+      TOOLCHAIN_REPO: LinxISA/linx-toolchain-build
+      TOOLCHAIN_REF: e6a31efb4cfb17f1f1c33265cbf6dbb61bbba156
+      TOOLCHAIN_INSTALL_DIR: ${{ github.workspace }}/toolchain/output/linx_blockisa_llvm_musl
+      LINX_TARGET: linx64v5-unknown-linux-musl
+      # All external fixture calls use the paired musl IntraCore runtime.
+      # Default compiler contract rejection tests run without this flag.
+      LINX_TEST_CXXFLAGS: -mlinx-runtime-intra-abi -fno-exceptions -fno-builtin
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: tileop-api
+      - name: Prepare paired SDK headers
+        uses: ./tileop-api/.github/actions/prepare-toolchain
+      - name: Checkout versioned capability compiler
+        uses: actions/checkout@v4
+        with:
+          repository: LinxISA/llvm-project
+          ref: 69ccb1fa1bdf8ab007ec15a808718ef5a20154c1
+          path: scalar-cvt-llvm
+      - name: Build capability compiler
+        run: |
+          cmake -S scalar-cvt-llvm/llvm -B scalar-cvt-llvm-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_PROJECTS=clang \
+            -DLLVM_TARGETS_TO_BUILD=LinxV5 -DLLVM_ENABLE_ASSERTIONS=ON \
+            -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF
+          cmake --build scalar-cvt-llvm-build --parallel 4 --target clang clang-resource-headers
+      - name: Verify compiler-generated macro and IR matrix
+        working-directory: tileop-api
+        env:
+          LINX_CXX: ${{ github.workspace }}/scalar-cvt-llvm-build/bin/clang++
+          LINX_SYSROOT: ${{ env.TOOLCHAIN_INSTALL_DIR }}/sysroot
+          PTO_CVT_REQUIRE_SIMT_CAPABILITY: '1'
+          PTO_CVT_OUTPUT_DIR: ${{ github.workspace }}/gate-results/scalar-cvt-capability
+        run: python3 test/test_scalar_cvt.py -v NativeConversion.test_target_capability_matrix
+      - name: Retain capability evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scalar-cvt-capability-evidence
+          path: gate-results/scalar-cvt-capability
+          if-no-files-found: ignore

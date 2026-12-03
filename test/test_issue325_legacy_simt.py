@@ -144,7 +144,11 @@ uint16_t invalid(__bf16x2 x) { return pto::bf16x2_lane_bits<2>(x); }
         # the absence of the check from another entry point.
         for name, source in cases.items():
             with self.subTest(entry=name):
-                self.reject(source, errors=1)
+                normal = name in ('normal', 'packed_to_packed', 'normal_return')
+                if normal:
+                    self.reject(source, message='Janus linx_cvt supports only FP32 to S32')
+                else:
+                    self.reject(source, errors=1)
 
     def test_bf16_operations_and_aliases(self):
         operations = [('fadd', 2), ('fsub', 2), ('fmul', 2), ('fdiv', 2),
@@ -180,7 +184,7 @@ __bf16 a(__bf16 x) { return blkv_bf16_fmmad(x, x, x); }
     def test_invalid_types_and_options_remain_rejected(self):
         cases = [
             ('void f(float &d, __bf16x2 s) { linx_cvt(d, s); }',
-             'unsupported linx_cvt(dst, src) type pair'),
+             'Janus linx_cvt supports only FP32 to S32'),
             ('void f(float &d, __fp16x2 s) { linx_cvt(d, s); }', 'deleted'),
             ('void f(__bf16x2 &d) { linx_cvt_packed(d, 1.f, 2); }',
              'unsupported linx_cvt_packed'),

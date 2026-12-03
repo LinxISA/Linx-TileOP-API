@@ -1708,15 +1708,41 @@ asm volatile(
 #endif
 
 
-enum LinxSat {
-  LINX_NOSAT = 0,
-  LINX_SAT   = 1,
-};
+#include "jcore/ScalarCvt.hpp"
 
-template <class...>
-struct linx_cvt_false {
-  enum { value = 0 };
-};
+// Preserve historical global names through the public API.
+using pto::LinxSat;
+using pto::LINX_NOSAT;
+using pto::LINX_SAT;
+using pto::detail::linx_cvt_false;
+using pto::detail::linx_valid_rmode;
+using pto::detail::linx_valid_sat;
+
+namespace pto::detail {
+// Janus scalar entry points deliberately share one support matrix. No packed,
+// P2P or address-space overload can fall through to legacy SIMT assembly.
+template <int RMode, int Sat, class Dst, class Src>
+LINX_CVT_INLINE void janus_scalar_cvt(Dst &dst, const Src &src) {
+  static_assert(pto::detail::linx_valid_rmode<RMode>::value, "invalid cvt RMode");
+  static_assert(pto::detail::linx_valid_sat<Sat>::value, "invalid cvt Sat");
+  // Remove only cv qualifiers for type matching. The references retain
+  // their qualifiers and address spaces through the actual load and store.
+  if constexpr (std::is_same_v<std::remove_cv_t<Dst>, int32_t> &&
+                std::is_same_v<std::remove_cv_t<Src>, float>) {
+    if constexpr (std::is_const_v<Dst>) {
+      static_assert(!std::is_const_v<Dst>, "Janus linx_cvt destination must be writable");
+    } else if constexpr (pto::detail::linx_valid_rmode<RMode>::value &&
+                         pto::detail::linx_valid_sat<Sat>::value) {
+      dst = pto::detail::scalar_cvt_f32_s32<RMode, Sat>(src);
+    }
+  } else {
+    static_assert(pto::detail::linx_cvt_false<Dst, Src>::value,
+                  "Janus linx_cvt supports only FP32 to S32 in the default "
+                  "address space; use TCVT for supported Local Tile conversions");
+  }
+}
+
+} // namespace pto::detail
 
 // Translation-unit capability, supplied by Clang from the selected CPU and
 // final target features. Missing markers on older compilers fail closed.
@@ -1739,16 +1765,6 @@ struct legacy_simt_available {
   "legacy SIMT conversion/BF16 API unavailable on Janus or an unverified "     \
   "target; use supported Tile TCVT/TADD APIs or an explicit packed scalar "    \
   "implementation (TileOP issue #325)"
-
-template <int RMode>
-struct linx_valid_rmode {
-  enum { value = RMode >= LINX_RNONE && RMode <= LINX_RHB };
-};
-
-template <int Sat>
-struct linx_valid_sat {
-  enum { value = Sat == LINX_NOSAT || Sat == LINX_SAT };
-};
 
 #define LINX_CVT_ASM(SRC_TYPE, DST_TYPE, SRC_REG, DST_REG, RMODE, SAT)        \
   "v.cvt." SRC_TYPE "2" DST_TYPE " %1." SRC_REG LINX_CVT_DST_PREFIX DST_REG   \
@@ -1927,9 +1943,12 @@ struct linx_valid_sat {
   } while (0)
 
 template <int RMode = LINX_RNONE, int Sat = LINX_NOSAT, class Dst, class Src>
-LINX_CVT_INLINE void linx_cvt(Dst &, const Src &) {
-  static_assert(linx_cvt_false<Dst, Src>::value,
-                "unsupported linx_cvt(dst, src) type pair");
+LINX_CVT_INLINE void linx_cvt(Dst &dst, const Src &src) {
+  if constexpr (!pto::detail::legacy_simt_enabled)
+    pto::detail::janus_scalar_cvt<RMode, Sat>(dst, src);
+  else
+    static_assert(linx_cvt_false<Dst, Src>::value,
+                  "unsupported linx_cvt(dst, src) type pair");
 }
 
 template <int RMode = LINX_RNONE, int Sat = LINX_NOSAT,
@@ -1943,8 +1962,12 @@ LINX_CVT_INLINE void linx_cvt_packed(Dst &, const Src0 &, const Src1 &) {
                         SRC_CPP, SRC_TYPE, SRC_REG, SRC_STORAGE)              \
   template <int RMode = LINX_RNONE, int Sat = LINX_NOSAT>                     \
   LINX_CVT_INLINE void linx_cvt(DST_CPP &dst, const SRC_CPP &src) {           \
-    LINX_CVT_DISPATCH_NORMAL(RMode, Sat, SRC_TYPE, DST_TYPE, SRC_REG,         \
-                             DST_REG, DST_STORAGE, SRC_STORAGE, dst, src);    \
+    if constexpr (!pto::detail::legacy_simt_enabled) {                        \
+      pto::detail::janus_scalar_cvt<RMode, Sat>(dst, src);                     \
+    } else {                                                                 \
+      LINX_CVT_DISPATCH_NORMAL(RMode, Sat, SRC_TYPE, DST_TYPE, SRC_REG,       \
+                               DST_REG, DST_STORAGE, SRC_STORAGE, dst, src); \
+    }                                                                        \
   }
 
 #define LINX_DEFINE_CVT_PACKED(DST_CPP, DST_TYPE, DST_REG, DST_STORAGE,       \

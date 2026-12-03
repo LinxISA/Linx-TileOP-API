@@ -39,6 +39,7 @@ check: check-sync-proposal
 	python3 test/test_static_matmul_shapes.py
 	python3 test/test_predicate_adapters.py
 	python3 test/test_indexed_tlsu_range.py
+	python3 test/test_scalar_cvt.py
 	python3 test/test_scalar_shareability.py
 	python3 test/test_packed_bits.py
 	python3 test/test_packed_bf16_numeric.py

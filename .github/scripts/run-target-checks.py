@@ -12,7 +12,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 SUITES = (
-    'test_scalar_shareability', 'test_tsel_contract', 'test_pto059_gap_api',
+    'test_scalar_cvt', 'test_scalar_shareability', 'test_tsel_contract', 'test_pto059_gap_api',
     'test_pto_main_contract', 'test_indexed_tlsu_range',
     'test_issue312_bias_macro', 'test_issue314_row_expand_offset',
     'test_issue323_ir_contract', 'test_issue323_local_timg2col_inline',
