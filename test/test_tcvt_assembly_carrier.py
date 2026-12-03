@@ -30,12 +30,21 @@ class TCvtAssemblyCarrier(unittest.TestCase):
     setUpClass = classmethod(native.LLVM138NarrowTCMPTest.setUpClass.__func__)
     compile = native.LLVM138NarrowTCMPTest.compile
 
-    def test_low_optimization_keeps_parent_assignment_inline(self):
-        result = self.compile('-O0', '-S', '-emit-llvm', str(SOURCE), '-o', '-')
+    def test_low_optimization_keeps_assign_data_inline(self):
+        result = self.compile(
+            '-O0', '-S', '-emit-llvm',
+            str(native.SOURCES / 'AssignDataCarrier.cpp'), '-o', '-')
         self.assertEqual(result.returncode, 0, result.stdout)
-        calls = [line.strip() for line in result.stdout.splitlines()
-                 if 'call ' in line and 'assignData' in line]
-        self.assertEqual(calls, [], 'assignData must stay inline at -O0')
+        function = re.search(
+            r'^define [^\n]*@assign_packed\([^\n]*\{\n(.*?)^\}',
+            result.stdout, re.M | re.S,
+        )
+        self.assertIsNotNone(function, result.stdout)
+        body = function[1]
+        self.assertNotRegex(body, r'\bcall\b[^\n]*(?:assignData|llvm\.memcpy)')
+        carrier = re.search(r'(%[\w.]+) = load <512 x i32>,', body)
+        self.assertIsNotNone(carrier, body)
+        self.assertIn(f'store <512 x i32> {carrier[1]},', body)
 
     def test_continuation_preserves_both_input_roles(self):
         result = self.compile('-O2', '-S', '-emit-llvm', str(SOURCE), '-o', '-')

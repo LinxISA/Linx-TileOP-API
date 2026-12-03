@@ -1388,9 +1388,13 @@ public:
 
   __attribute__((always_inline)) void assignData(const TileDType &data) {
 #ifdef __linx
-    // Keep a completed assembly parent in its register carrier. An outlined
-    // aggregate assignment would save/reload it as an untyped i32 vector.
-    this->data() = data.Register;
+    if constexpr (std::is_array_v<TileRegisterType>) {
+      // The host shim stores the register in a C++ array.
+      data_ = data;
+    } else {
+      // Preserve the native Tile register value through assignment.
+      this->data() = data.Register;
+    }
 #else
     data_ = data;
 #endif

@@ -53,6 +53,7 @@ jobs:
         run: |
           python3 test/test_pr_gate_cache_order.py
           python3 test/test_runtime_adapter_contract.py
+          python3 test/test_element_tile_api.py ElementTileAPITest.test_type_and_logical_partition -v
           c++ -std=c++17 -Iinclude test/test_sync_core_contract.cpp -o "$RUNNER_TEMP/sync-core-contract"
           "$RUNNER_TEMP/sync-core-contract"
 
