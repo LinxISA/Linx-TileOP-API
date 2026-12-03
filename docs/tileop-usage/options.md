@@ -6,6 +6,14 @@
 本文中的 API、字段和合法组合以当前仓库为准；具体矩阵操作是否支持某个属性，还必须同时
 满足对应的 `TMATMUL*`、`TGEMV*` 操作页约束。
 
+## Local TIMG2COL
+
+Local `TIMG2COL` 不使用 `fixp::Options`。基础重载从 `dst.GetValidRow()`
+读取四 PE 共同的核心总行数；显式 `groupRows` 重载才允许 `dst` 保存各 PE
+各自的分片行数。四 PE 均执行 producer，只有非空分片可消费输出。
+完整 shape 表、避免 unsigned 下溢的计算和 17 行尾分片示例见
+[Local TIMG2COL 调用契约](../block/TIMG2COL.md#local-输出的协作与消费契约issue-323)。
+
 ## TCMP 窄列 carrier
 
 `fixp::Options` 不改变 `TCMP` 的 source carrier。构造参数 `(rows, 1)`

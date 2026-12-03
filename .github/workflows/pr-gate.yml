@@ -100,7 +100,25 @@ jobs:
         env:
           LINX_CXX: ${{ env.TOOLCHAIN_INSTALL_DIR }}/bin/clang++
           LINX_SYSROOT: ${{ env.TOOLCHAIN_INSTALL_DIR }}/sysroot
-        run: python3 test/test_issue323_local_timg2col_inline.py -v
+          LINX_TEST_OUTPUT_DIR: ${{ github.workspace }}/issue323-artifacts
+        run: |
+          {
+            echo "### Issue 323 compiler pairing"
+            echo "Resolved LLVM SHA: ${{ steps.toolchain.outputs.llvm-sha }}"
+            "$LINX_CXX" --version
+            echo "This check covers the pinned development compiler. The 0.59 release pairing is a separate follow-up."
+            echo "Release pairing: https://github.com/LinxISA/llvm-project/issues/164"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 test/test_issue323_ir_contract.py -v
+          python3 test/test_issue323_local_timg2col_inline.py -v
+
+      - name: Upload issue 323 failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: issue323-failure-artifacts
+          path: issue323-artifacts
+          if-no-files-found: ignore
 
       - name: Check LLVM issue 138 narrow TCMP carriers
         working-directory: tileop-api
