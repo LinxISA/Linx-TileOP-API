@@ -9,6 +9,9 @@
 ```cpp
 // 直接物化为 Local CUBE（ND/NHWC 源寻址；ND2M16/ND2M32 布局）
 template <is_tile_data_v tile_shape_out, is_global_data_v gm_shape>
+void TIMG2COL(tile_shape_out &dst, gm_shape &src, TIMG2COLParams params);
+
+template <is_tile_data_v tile_shape_out, is_global_data_v gm_shape>
 void TIMG2COL(tile_shape_out &dst, gm_shape &src,
               uint64_t param0, uint64_t param1, uint64_t param2);
 
@@ -51,7 +54,7 @@ S32, S16, S8, U32, U16, U8
 
 | 参数 | 说明 |
 | --- | --- |
-| `dst` | 输出 Tile；成功调用后写入操作结果。 |
+| `dst` | 输出 Tile；Local 输出仅在非空分片 PE 上产生可消费的结果。 |
 | `src` | GM feature-map 基址。 |
 | `param0` | 输入尺寸、Cin 和 kernel 尺寸的打包参数字。 |
 | `param1` | padding、dilation、stride 和扩展控制的打包参数字。 |
@@ -81,6 +84,42 @@ S32, S16, S8, U32, U16, U8
 - 数据类型、形状、有效区域、布局、容量和存储位置必须满足该操作要求；
 - 输入 Tile 必须已初始化，输出 Tile 必须具有足够容量；
 - 参数顺序必须与接口声明一致，不要添加接口未声明的操作数。
+
+### Local 输出的协作与消费契约（issue #323）
+
+三个 Local 重载均为强制内联接口，避免 wrapper 返回时通过普通 C++ ABI
+在所有 PE 上保存输出。零行 PE 不分配 Local Tile，也没有 GM 读取、payload
+写入或 definedness 效果，因此不能读取、存储或将其 `dst` 传给后续 Tile 操作。
+四个 PE 仍必须执行 `TIMG2COL`，保持 `mask=1111`；不能用分片判断跳过 producer。
+
+按 `BundleTIMG2COLValidRowForOutput`，令 `M` 为 M16 的 16 或 M32 的 32，
+`R` 为实际传入 `LB1` 的核心总行数，各 PE 的有效行数为：
+
+```text
+peRows = max(0, min(M, R - pe * M))
+```
+
+以上公式采用数学整数运算。`groupRows` 是 `size_t`，应在减法前检查范围：
+
+```cpp
+const size_t start = static_cast<size_t>(get_thread_idx()) * M;
+const size_t remaining = groupRows > start ? groupRows - start : 0;
+const size_t peRows = remaining < M ? remaining : M;
+```
+
+| Local 调用形式 | producer 核心总行数 R（LB1） | consumer 的本 PE 有效行数 |
+| --- | --- | --- |
+| params / 三 word 基础重载 | `dst.GetValidRow()`，四 PE 必须一致 | 由 R 和 PE id 计算，只在非空分片消费 |
+| 显式 `groupRows` 重载 | `groupRows`，四 PE 必须一致 | `dst(peRows)` 可记录各 PE 不同的分片行数 |
+
+不要给基础重载传入 `dst(peRows)`：这会让 LB1 在各 PE 上不一致，空分片
+甚至会传入非法的核心总行数 0。尾分片的 GM 偏移和有效范围必须匹配实际行数。
+另见 [Options 指南](../tileop-usage/options.md#local-timg2col)。
+
+强制内联只消除这三个 API wrapper 的调用边界。用户自定义 `noinline` helper、
+结果跨调用保存以及寄存器压力引起的 spill 仍需要编译器的 per-PE definedness/ABI
+支持，见 [LLVM issue #164](https://github.com/LinxISA/llvm-project/issues/164)。
+不得依赖提高全局 inline threshold 来替代此契约。
 
 ## 约束
 
@@ -163,31 +202,50 @@ selector；它们不能与 Shared `NORM`/`DN2ND` 的 source-order conversion sel
 
 ## 使用示例
 
+以下完整函数使用 NHWC `[1,16,8,3]` 输入、1×1 kernel、无 padding、
+单位 dilation 和 stride。四个 PE 传入相同的输入指针和 producer 参数。
+第一例只由 PE0 存储；第二例的 17 行由 PE0/PE1 分别存储 16/1 行。
+输入至少有 384 个 float，两例的输出分别至少有 128/136 个 float。
+required 编译测试直接提取本代码块。
+
 ```cpp
 #include <common/pto_tileop.hpp>
-
 using namespace pto;
-using GM = global_tensor<float, RowMajor<8, 256>>;
-using TileT = CubeTileM32<float, 32, 256>;
-float src_data[8 * 256] = {};
-GM src_global(src_data);
-TileT dst;
-TIMG2COL(dst, src_global, 0x0008000800040008ULL, 0, 0);
+
+constexpr TIMG2COLParams exampleParams{
+    16ULL | (8ULL << 16) | (3ULL << 32) | (1ULL << 48) | (1ULL << 56),
+    (1ULL << 32) | (1ULL << 37) | (1ULL << 42) | (1ULL << 48), 0};
+static_assert(is_timg2col_params_base_legal(exampleParams));
+using FeatureGM = global_tensor<float, RowMajor<128, 3>>;
+
+extern "C" void example_pe0(float *input, float *output) {
+  FeatureGM src(input);
+  global_tensor<float, RowMajor<16, 8>> out(output);
+  CubeTileM16<float, 16, 8> dst;
+  TIMG2COL(dst, src, exampleParams);
+  if (get_thread_idx() == 0)
+    TSTORE(out, dst);
+}
+
+extern "C" void example_tail17(float *input, float *output) {
+  constexpr size_t M = 16;
+  constexpr size_t groupRows = 17;
+  FeatureGM src(input);
+  const size_t start = static_cast<size_t>(get_thread_idx()) * M;
+  const size_t remaining = groupRows > start ? groupRows - start : 0;
+  const size_t peRows = remaining < M ? remaining : M;
+  CubeTileM16<float, 16, 8, DYNAMIC, 8> dst(peRows);
+  TIMG2COL(dst, src, exampleParams.param0, exampleParams.param1,
+           exampleParams.param2, groupRows);
+  if (peRows != 0) {
+    global_tensor<float, RowMajor<DYNAMIC, 8>> out(output + start * 8, peRows);
+    TSTORE(out, dst);
+  }
+}
 ```
 
-NCHW 源经 SharedND 物化（DN2ND 寻址）：
-
-```cpp
-using namespace pto;
-using SharedND = SharedTile<Tile<Location::Vec, __half, 64, 64,
-                                     BLayout::RowMajor, 64, 64>>;
-using FeatureGM = global_tensor<__half, RowMajor<64, 64>>;
-__half buf[64 * 64] = {};
-FeatureGM feature(buf);
-SharedND shared;
-TIMG2COL_SPART<DN2ND>(shared, feature,
-                      TIMG2COLParams{0x0008000800040008ULL, 0, 0}, 1);
-```
+NCHW 源的 SharedND 用法见上节；同样必须传入非零 dilation/stride，
+不能将 `param1=0` 作为默认值。
 
 涉及不同输入尺寸、padding、stride、dilation 或起始位置时，请按
 TIMG2COL parameter contract 重新打包三个参数字，而不是使用旧的二维位置参数。
