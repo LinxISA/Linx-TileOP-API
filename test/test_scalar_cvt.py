@@ -442,7 +442,8 @@ extern "C" void discarded(float s) {
                      'extern "C" int32_t f(float x) { return linx_cvt_as<int32_t>(x); }')
         # Test old compilers and zero-valued macros as restricted Janus.
         for name, options in (('no-macro', ['-U__linx_simt']),
-                              ('zero-macro', ['-D__linx_simt=0'])):
+                              ('zero-macro', ['-D__linx_simt=0']),
+                              ('no-contract', ['-mcpu=simt', '-U__linx_simt_contract'])):
             output = self.d/(name+'.ll')
             r = self.run_command(self.flags + options + ['-O2', '-S', '-emit-llvm',
                                      str(p), '-o', str(output)], name+'.log')
@@ -464,15 +465,16 @@ extern "C" void discarded(float s) {
             self.assertEqual(r.returncode, 0, r.stderr)
             macro = re.search(r'^#define __linx_simt (\d+)$', r.stdout, re.M)
             if name == 'simt':
-                has_capability = bool(macro and int(macro[1]))
+                contract = re.search(r'^#define __linx_simt_contract (\d+)$', r.stdout, re.M)
+                has_capability = bool(contract and int(contract[1]) >= 1 and macro and int(macro[1]))
                 if os.environ.get('PTO_CVT_REQUIRE_SIMT_CAPABILITY'):
-                    self.assertTrue(has_capability, 'compiler must include LLVM PR #167')
+                    self.assertTrue(has_capability, 'compiler must publish the LLVM #168 SIMT contract')
             if name == 'janus':
                 self.assertIsNone(macro)
             elif has_capability:
                 self.assertEqual(bool(macro and int(macro[1])), enabled, name)
-            else:
-                self.assertIsNone(macro, name)
+            # Older compilers may publish __linx_simt without the versioned
+            # contract. The API must still select the restricted fallback.
             output = self.d/(name+'.ll')
             r = self.run_command(flags + options + ['-O2', '-S', '-emit-llvm',
                                                     str(p), '-o', str(output)], name+'-ir.log')
@@ -487,7 +489,7 @@ extern "C" void discarded(float s) {
         self.manifest['simt_capability'] = has_capability
         self.write_manifest()
         if not has_capability:
-            self.skipTest('legacy compiler verified restricted fallback; compiler-defined SIMT needs LLVM #167')
+            self.skipTest('legacy compiler verified restricted fallback; compiler-defined SIMT needs LLVM #168')
 
     def test_header_include_order(self):
         for i, headers in enumerate((
@@ -516,12 +518,12 @@ extern "C" void discarded(float s) {
             ('sat', 'int32_t d; float s=0; linx_cvt<1,2>(d,s);', 'invalid cvt Sat'),
             ('type', 'float d; int32_t s=0; linx_cvt(d,s);', 'supports only FP32 to S32'),
             ('double', 'int32_t d; double s=0; linx_cvt(d,s);', 'supports only FP32 to S32'),
-            ('packed', '__fp16x2 d; float s=0; linx_cvt_packed(d,s,s);', 'linx_cvt_packed is unsupported'),
+            ('packed', '__fp16x2 d; float s=0; linx_cvt_packed(d,s,s);', 'legacy SIMT conversion/BF16 API unavailable'),
             ('p2p', '__fp16x2 d,s; linx_cvt(d,s);', 'supports only FP32 to S32'),
             ('as6', '__attribute__((address_space(6))) __fp16x2 *d=nullptr; '
-             '__bf16x2 s; linx_cvt(*d,s);', 'supports only FP32 to S32'),
-            ('package', '__fp16x2 d; float s=0; linx_cvt_package(d,s,s);', 'linx_cvt_packed is unsupported'),
-            ('package_as', 'float s=0; (void)linx_cvt_package_as<__fp16x2>(s,s);', 'linx_cvt_packed is unsupported'),
+             '__bf16x2 s; linx_cvt(*d,s);', 'legacy SIMT conversion/BF16 API unavailable'),
+            ('package', '__fp16x2 d; float s=0; linx_cvt_package(d,s,s);', 'legacy SIMT conversion/BF16 API unavailable'),
+            ('package_as', 'float s=0; (void)linx_cvt_package_as<__fp16x2>(s,s);', 'legacy SIMT conversion/BF16 API unavailable'),
             ('as', 'double s=0; (void)linx_cvt_as<int32_t>(s);', 'supports only FP32 to S32'),
         ]
         for name, body, diagnostic in cases:

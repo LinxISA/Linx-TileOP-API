@@ -314,19 +314,58 @@ constexpr bool tile_carrier_width_compatible(int StoredCode, int OperationCode) 
   return type_traits_code_bits(StoredCode) == type_traits_code_bits(OperationCode);
 }
 
-// PTO-ISA v0.58 (pto-spec#322) TCVT datatype-pair legality for the derived
+// PTO-ISA TCVT datatype-pair legality for the derived
 // RCPE6M2 type. RCPE6M2 (code 21) reuses the E6M2 code space as a source-only
 // reciprocal type: it has no destination encoding, and the only legal TCVT
-// destinations for an RCPE6M2 source are FP16 and BF16. All other pairs are
+// destinations for an RCPE6M2 source are FP16 and BF16. HiF4X2 is a composite
+// Matrix-MX payload, never a standalone TCVT source or destination. Other pairs are
 // left permissive here so existing conversions (including E6M2, which is not
 // narrowed) remain unaffected.
 constexpr bool is_legal_tcvt_datatype_pair(int SrcCode, int DstCode) {
+  if (SrcCode == __type_fp4_hif4x2 || DstCode == __type_fp4_hif4x2)
+    return false;
   if (DstCode == __type_rcpe6m2)
     return false; // RCPE6M2 has no destination encoding.
   if (SrcCode == __type_rcpe6m2)
     return DstCode == __type_fp16 || DstCode == __type_bf16;
   return true;
 }
+
+template <typename Element>
+inline constexpr bool tile_uses_row_local_pairs_v =
+    type_traits<Element>::TypeCode == __type_fp4_e2m1x2 ||
+    type_traits<Element>::TypeCode == __type_fp4_e1m2x2;
+
+template <typename Element>
+constexpr int tile_row_storage_bytes(int columns) {
+  if constexpr (tile_uses_row_local_pairs_v<Element>)
+    return (columns + 1) / 2;
+  return (columns * tile_element_bits_v<Element> + 7) / 8;
+}
+
+// rows-columns.asl: admitted non-power-of-two RowMajor profiles allow unused
+// destination capacity. Producers such as TLOAD still derive source physical
+// rows from their entire allocation, rather than the declared/valid rows.
+template <typename T>
+inline constexpr bool ordinary_tcvt_has_capacity_tail_v =
+    T::BFractal == BLayout::RowMajor && T::Cols > 0 &&
+    (T::Cols & (T::Cols - 1)) != 0 &&
+    (type_traits<typename T::DType>::TypeCode == __type_fp32 ||
+     type_traits<typename T::DType>::TypeCode == __type_fp16 ||
+     type_traits<typename T::DType>::TypeCode == __type_bf16 ||
+     tile_uses_row_local_pairs_v<typename T::DType>);
+
+template <typename T>
+inline constexpr int ordinary_tcvt_physical_rows_v =
+    tile_uses_row_local_pairs_v<typename T::DType>
+        ? T::StorageBytes / tile_row_storage_bytes<typename T::DType>(T::Cols)
+        : (T::StorageBytes * 8) /
+              (T::Cols * tile_element_bits_v<typename T::DType>);
+
+template <typename T>
+inline constexpr bool ordinary_tcvt_columns_legal_v =
+    ordinary_tcvt_has_capacity_tail_v<T> ||
+    (T::Cols > 0 && (T::Cols & (T::Cols - 1)) == 0);
 
 // PTO-SPEC #388: explicit nonzero TCVT rounding modes round same-type
 // floating operands to an integer-valued result. RTO is not applicable to
@@ -851,9 +890,14 @@ struct GlobalTensor {
   static constexpr int RowStride = staticStride[3];
   static constexpr int ColStride = staticStride[4];
 
-  inline GlobalTensor() = default;
+  // Expose descriptor storage before Scalar GM scope assignment. A regular
+  // constructor call would make the descriptor escape and keep calls between
+  // OPEN Local writers, where a Tile cannot cross a normal call ABI.
+  __attribute__((always_inline)) GlobalTensor() = default;
 
-  inline GlobalTensor(DType *data, const Shape &shape = defaultShape, const Stride &stride = defaultStride)
+  __attribute__((always_inline)) GlobalTensor(
+      DType *data, const Shape &shape = defaultShape,
+      const Stride &stride = defaultStride)
   {
     data_ = data;
 
@@ -873,8 +917,9 @@ struct GlobalTensor {
   // Source descriptors are also commonly constructed from read-only buffers.
   // Keep the descriptor representation mutable because the same type is used
   // by store operations, while accepting const pointers at the API boundary.
-  inline GlobalTensor(const DType *data, const Shape &shape = defaultShape,
-                      const Stride &stride = defaultStride)
+  __attribute__((always_inline)) GlobalTensor(
+      const DType *data, const Shape &shape = defaultShape,
+      const Stride &stride = defaultStride)
       : GlobalTensor(const_cast<DType *>(data), shape, stride) {}
 
   inline int GetShape(const int dim) const
@@ -1049,10 +1094,14 @@ public:
     while (capacity < bytes) capacity *= 2;
     return capacity;
   }
-  static constexpr int StorageBytes =
-      round_capacity(IsCubeLayout
-                         ? CubeRequiredBytes
-                         : (Rows * Cols * tile_element_bits_v<DType> + 7) / 8);
+  static constexpr int StorageBytes = round_capacity([] {
+    if constexpr (IsCubeLayout) return CubeRequiredBytes;
+    if constexpr (BFractal_ == BLayout::RowMajor &&
+                  SFractal_ == SLayout::NoneBox &&
+                  tile_uses_row_local_pairs_v<DType>)
+      return Rows * tile_row_storage_bytes<DType>(Cols);
+    return (Rows * Cols * tile_element_bits_v<DType> + 7) / 8;
+  }());
   // PTO #399 exact-capacity CUBE geometry.  For M16/M32, every byte selected
   // by SizeCode belongs to the physical descriptor, including capacity tail
   // beyond the minimum logical CELL envelope.  N8 retains its valid-derived
@@ -1231,29 +1280,29 @@ public:
       TilesizeCode >= __tilesize_128B && TilesizeCode <= __tilesize_256KB;
 
   // constructor for static shape
-  Tile() { };
+  __attribute__((always_inline)) Tile() { };
   template <int RowMask = ValidRow, int ColMask = ValidCol>
-  Tile(std::enable_if_t<(RowMask > 0) && (ColMask > 0), DType> val);
+  __attribute__((always_inline)) Tile(std::enable_if_t<(RowMask > 0) && (ColMask > 0), DType> val);
 
   // constructor for both dimensions are runtime variables
   template <int RowMask = ValidRow, int ColMask = ValidCol>
-  Tile(std::enable_if_t<RowMask == -1 && ColMask == -1, size_t> VR,
+  __attribute__((always_inline)) Tile(std::enable_if_t<RowMask == -1 && ColMask == -1, size_t> VR,
        std::enable_if_t<RowMask == -1 && ColMask == -1, size_t> VC);
   template <int RowMask = ValidRow, int ColMask = ValidCol>
-  Tile(DType val, std::enable_if_t<RowMask == -1 && ColMask == -1, size_t> VR,
+  __attribute__((always_inline)) Tile(DType val, std::enable_if_t<RowMask == -1 && ColMask == -1, size_t> VR,
                   std::enable_if_t<RowMask == -1 && ColMask == -1, size_t> VC);
 
   // constructor for row dimension is runtime variables
   template <int RowMask = ValidRow, int ColMask = ValidCol>
-  Tile(std::enable_if_t<(RowMask == -1) && (ColMask > 0), size_t> VR);
+  __attribute__((always_inline)) Tile(std::enable_if_t<(RowMask == -1) && (ColMask > 0), size_t> VR);
   template <int RowMask = ValidRow, int ColMask = ValidCol>
-  Tile(DType val, std::enable_if_t<(RowMask == -1) && (ColMask > 0), size_t> VR);
+  __attribute__((always_inline)) Tile(DType val, std::enable_if_t<(RowMask == -1) && (ColMask > 0), size_t> VR);
 
   // constructor for col dimension is runtime variables
   template <int RowMask = ValidRow, int ColMask = ValidCol>
-  Tile(std::enable_if_t<(RowMask > 0) && (ColMask == -1), size_t> VC);
+  __attribute__((always_inline)) Tile(std::enable_if_t<(RowMask > 0) && (ColMask == -1), size_t> VC);
   template <int RowMask = ValidRow, int ColMask = ValidCol>
-  Tile(DType val, std::enable_if_t<(RowMask > 0) && (ColMask == -1), size_t> VC);
+  __attribute__((always_inline)) Tile(DType val, std::enable_if_t<(RowMask > 0) && (ColMask == -1), size_t> VC);
 
   static constexpr int byteSize = 32;
   static constexpr bool isBoxedLayout = (SFractal != SLayout::NoneBox);
@@ -1305,13 +1354,24 @@ public:
   int RowMaskInternal;
   int ColMaskInternal;
 
+  __attribute__((always_inline)) void SetValidShape(int rows, int columns) {
+    if constexpr (ValidRow == DYNAMIC) RowMaskInternal = rows;
+    if constexpr (ValidCol == DYNAMIC) ColMaskInternal = columns;
+  }
+
+  template <typename TileLike>
+  __attribute__((always_inline)) void SetValidShape(const TileLike &source) {
+    SetValidShape(source.GetValidRow(), source.GetValidCol());
+  }
+
   template <int RowMask = ValidRow>
   static constexpr std::enable_if_t<(RowMask > 0), int> GetValidRow() {
     return RowMask;
   }
 
   template <int RowMask = ValidRow>
-  std::enable_if_t<RowMask == -1, int> GetValidRow() const {
+  __attribute__((always_inline)) std::enable_if_t<RowMask == -1, int>
+  GetValidRow() const {
     return RowMaskInternal;
   }
 
@@ -1321,7 +1381,8 @@ public:
   }
 
   template <int ColMask = ValidCol>
-  std::enable_if_t<ColMask == -1, int> GetValidCol() const {
+  __attribute__((always_inline)) std::enable_if_t<ColMask == -1, int>
+  GetValidCol() const {
     return ColMaskInternal;
   }
 
@@ -1538,15 +1599,15 @@ public:
 
   template <typename T = void,
             typename = std::enable_if_t<(Rows != DYNAMIC && Cols != DYNAMIC), T>>
-  global_tensor(DType* data)
+  __attribute__((always_inline)) global_tensor(DType* data)
             : impl_(data), layout_(MLayout{}) {}
 
-  global_tensor(const DType* data)
+  __attribute__((always_inline)) global_tensor(const DType* data)
             : impl_(const_cast<DType*>(data)), layout_(MLayout{}) {}
 
   template <typename T = void,
             typename = std::enable_if_t<(Rows == DYNAMIC && Cols != DYNAMIC) || (Rows != DYNAMIC && Cols == DYNAMIC), T>>
-  global_tensor(DType* data, int stride) {
+  __attribute__((always_inline)) global_tensor(DType* data, int stride) {
     if constexpr ((Rows == DYNAMIC && Cols != DYNAMIC && isRowMajor) || (Rows != DYNAMIC && Cols == DYNAMIC && !isRowMajor)) {
       impl_ = Impl(data, shape_t{}, stride_t(stride)); layout_ = MLayout{};
     } else {
@@ -1556,7 +1617,7 @@ public:
 
   template <typename T = void,
             typename = std::enable_if_t<(Rows == DYNAMIC && Cols == DYNAMIC), T>>
-  global_tensor(DType* data, int dynamicRow, int dynamicCol)
+  __attribute__((always_inline)) global_tensor(DType* data, int dynamicRow, int dynamicCol)
             : impl_(data, shape_t{}, stride_t(dynamicRow*dynamicCol, dynamicCol, dynamicRow)), layout_(MLayout{}) {}
 
   template<MemoryScope Scope> auto scalar_access() {
@@ -1741,6 +1802,8 @@ template <typename T> concept is_boxed_data_v = is_boxed_tile<T>;
 // It preserves the wrapped Local Tile's role, shape, dtype and layout exactly
 // (per the LinxISA v0.58 Shared semantics) and owns no Local TileDType payload.
 //
+// Inline these carriers before Scalar GM scope assignment so their reference
+// and opaque handle can be promoted rather than materialized in memory.
 // The compiler allocates the opaque handle to S0..S255. It must not be
 // materialized as an ordinary integer or passed through a normal GPR ABI.
 template <typename LocalTile>
@@ -1787,44 +1850,44 @@ public:
   static constexpr int byteSize = LocalTile::byteSize;
   static constexpr int kBytes = LocalTile::kBytes;
 
-  SharedTile()
+  __attribute__((always_inline)) SharedTile()
       : RowMaskInternal(ValidRow == DYNAMIC ? 0 : ValidRow),
         ColMaskInternal(ValidCol == DYNAMIC ? 0 : ValidCol),
         PendingRowMaskInternal(0), PendingColMaskInternal(0) {}
 
-  explicit SharedTile(const LocalTile &local)
+  __attribute__((always_inline)) explicit SharedTile(const LocalTile &local)
       : RowMaskInternal(local.GetValidRow()),
         ColMaskInternal(local.GetValidCol()), PendingRowMaskInternal(0),
         PendingColMaskInternal(0) {}
 
-  int GetValidRow() const { return RowMaskInternal; }
-  int GetValidCol() const { return ColMaskInternal; }
+  __attribute__((always_inline)) int GetValidRow() const { return RowMaskInternal; }
+  __attribute__((always_inline)) int GetValidCol() const { return ColMaskInternal; }
 
   template <typename TileLike>
-  void SetValidShape(const TileLike &local) {
+  __attribute__((always_inline)) void SetValidShape(const TileLike &local) {
     RowMaskInternal = local.GetValidRow();
     ColMaskInternal = local.GetValidCol();
   }
 
-  void BeginAssembledValidShape(int rows, int columns) {
+  __attribute__((always_inline)) void BeginAssembledValidShape(int rows, int columns) {
     PendingRowMaskInternal = rows;
     PendingColMaskInternal = columns;
   }
 
-  void MergeAssembledValidShape(int rows, int columns) {
+  __attribute__((always_inline)) void MergeAssembledValidShape(int rows, int columns) {
     if (rows > PendingRowMaskInternal)
       PendingRowMaskInternal = rows;
     if (columns > PendingColMaskInternal)
       PendingColMaskInternal = columns;
   }
 
-  void PublishAssembledValidShape() {
+  __attribute__((always_inline)) void PublishAssembledValidShape() {
     RowMaskInternal = PendingRowMaskInternal;
     ColMaskInternal = PendingColMaskInternal;
   }
 
-  unsigned long &handle_ref() { return Handle; }
-  unsigned long handle() const { return Handle; }
+  __attribute__((always_inline)) unsigned long &handle_ref() { return Handle; }
+  __attribute__((always_inline)) unsigned long handle() const { return Handle; }
 
   // No data() accessor: a Shared operand must never be passed to an ordinary
   // tile-register inline-asm operand. Shared-aware operations use handle() with
@@ -1962,13 +2025,13 @@ class SharedTileRoleView {
   static constexpr int byteSize = SourceSharedTile::byteSize;
   static constexpr int kBytes = SourceSharedTile::kBytes;
 
-  explicit constexpr SharedTileRoleView(SourceSharedTile &source)
+  __attribute__((always_inline)) explicit constexpr SharedTileRoleView(SourceSharedTile &source)
       : SourceValue(source) {}
 
-  int GetValidRow() const { return SourceValue.GetValidRow(); }
-  int GetValidCol() const { return SourceValue.GetValidCol(); }
-  unsigned long handle() const { return SourceValue.handle(); }
-  unsigned long &handle_ref() { return SourceValue.handle_ref(); }
+  __attribute__((always_inline)) int GetValidRow() const { return SourceValue.GetValidRow(); }
+  __attribute__((always_inline)) int GetValidCol() const { return SourceValue.GetValidCol(); }
+  __attribute__((always_inline)) unsigned long handle() const { return SourceValue.handle(); }
+  __attribute__((always_inline)) unsigned long &handle_ref() { return SourceValue.handle_ref(); }
 
  private:
   SourceSharedTile &SourceValue;
@@ -2094,6 +2157,9 @@ template <int GroupN> constexpr uint8_t group_n_code() {
   return 9;
 }
 
+// Inline the complete options builder chain before scalar shareability
+// lowering. Otherwise pointer fields become scoped memory operations and
+// register-only U64/CUBE_N8 operands cannot be promoted out of memory.
 template <FixpAttr Attr_, typename QuantTile_ = NoOperand,
           typename ReluTile_ = NoOperand, typename RowMaxIn_ = NoOperand,
           typename RowMaxOut_ = NoOperand,
@@ -2116,17 +2182,18 @@ struct Options {
   GroupMaxOut *GroupOut = nullptr;
   CScaleTile *CScale = nullptr;
 
-  constexpr Options() = default;
+  __attribute__((always_inline)) constexpr Options() = default;
 
-  constexpr Options(uint64_t QuantDescriptor, uint64_t LReluDescriptor,
-                    QuantTile *Quant, ReluTile *Relu, RowMaxIn *RowIn,
-                    RowMaxOut *RowOut, GroupMaxOut *GroupOut,
-                    CScaleTile *CScale = nullptr)
+  __attribute__((always_inline)) constexpr Options(
+      uint64_t QuantDescriptor, uint64_t LReluDescriptor, QuantTile *Quant,
+      ReluTile *Relu, RowMaxIn *RowIn, RowMaxOut *RowOut,
+      GroupMaxOut *GroupOut, CScaleTile *CScale = nullptr)
       : QuantDescriptor(QuantDescriptor), LReluDescriptor(LReluDescriptor),
         Quant(Quant), Relu(Relu), RowIn(RowIn), RowOut(RowOut),
         GroupOut(GroupOut), CScale(CScale) {}
 
-  template <bool Enable = true> constexpr auto transpose_a() const {
+  template <bool Enable = true>
+  __attribute__((always_inline)) constexpr auto transpose_a() const {
     constexpr FixpAttr NewAttr = Attr.transpose_a(Enable);
     return Options<NewAttr, QuantTile, ReluTile, RowMaxIn, RowMaxOut,
                    GroupMaxOut, CScaleTile>(QuantDescriptor, LReluDescriptor,
@@ -2134,7 +2201,8 @@ struct Options {
                                             GroupOut, CScale);
   }
 
-  template <bool Enable = true> constexpr auto transpose_b() const {
+  template <bool Enable = true>
+  __attribute__((always_inline)) constexpr auto transpose_b() const {
     constexpr FixpAttr NewAttr = Attr.transpose_b(Enable);
     return Options<NewAttr, QuantTile, ReluTile, RowMaxIn, RowMaxOut,
                    GroupMaxOut, CScaleTile>(QuantDescriptor, LReluDescriptor,
@@ -2142,7 +2210,8 @@ struct Options {
                                             GroupOut, CScale);
   }
 
-  template <bool Enable = true> constexpr auto cscale_enable() const {
+  template <bool Enable = true>
+  __attribute__((always_inline)) constexpr auto cscale_enable() const {
     constexpr FixpAttr NewAttr = Attr.cscale_enable(Enable);
     return Options<NewAttr, QuantTile, ReluTile, RowMaxIn, RowMaxOut,
                    GroupMaxOut, CScaleTile>(QuantDescriptor, LReluDescriptor,
@@ -2150,7 +2219,7 @@ struct Options {
                                             GroupOut, CScale);
   }
 
-  constexpr auto relu() const {
+  __attribute__((always_inline)) constexpr auto relu() const {
     static_assert(Attr.Relu == FixpReluMode::None,
                   "FPATR config ReLU mode was already selected");
     constexpr FixpAttr NewAttr = with_relu(Attr, FixpReluMode::Relu);
@@ -2160,7 +2229,7 @@ struct Options {
                                             GroupOut, CScale);
   }
 
-  constexpr auto lrelu(uint64_t Descriptor) const {
+  __attribute__((always_inline)) constexpr auto lrelu(uint64_t Descriptor) const {
     static_assert(Attr.Relu == FixpReluMode::None,
                   "FPATR config ReLU mode was already selected");
     constexpr FixpAttr NewAttr = with_relu(Attr, FixpReluMode::LRelu);
@@ -2171,7 +2240,7 @@ struct Options {
   }
 
   template <is_local_tile_v Tile>
-  constexpr auto prelu(Tile &Parameter) const {
+  __attribute__((always_inline)) constexpr auto prelu(Tile &Parameter) const {
     static_assert(Attr.Relu == FixpReluMode::None,
                   "FPATR config ReLU mode was already selected");
     static_assert(std::is_same_v<ReluTile, NoOperand>,
@@ -2184,7 +2253,7 @@ struct Options {
   }
 
   template <is_local_tile_v Tile>
-  constexpr auto row_max(Tile &Output) const {
+  __attribute__((always_inline)) constexpr auto row_max(Tile &Output) const {
     static_assert(!Attr.RowMaxEn,
                   "FPATR config RowMax was already enabled");
     static_assert(std::is_same_v<RowMaxIn, NoOperand> &&
@@ -2198,7 +2267,8 @@ struct Options {
   }
 
   template <is_local_tile_v InputTile, is_local_tile_v OutputTile>
-  constexpr auto row_max(InputTile &Input, OutputTile &Output) const {
+  __attribute__((always_inline)) constexpr auto
+  row_max(InputTile &Input, OutputTile &Output) const {
     static_assert(!Attr.RowMaxEn,
                   "FPATR config RowMax was already enabled");
     static_assert(std::is_same_v<RowMaxIn, NoOperand> &&
@@ -2212,7 +2282,7 @@ struct Options {
   }
 
   template <int GroupN, is_local_tile_v Tile>
-  constexpr auto group_max(Tile &Output) const {
+  __attribute__((always_inline)) constexpr auto group_max(Tile &Output) const {
     static_assert(!Attr.GroupMaxEn,
                   "FPATR config GroupMax was already enabled");
     static_assert(std::is_same_v<GroupMaxOut, NoOperand>,
@@ -2224,7 +2294,7 @@ struct Options {
                                RowIn, RowOut, &Output, CScale);
   }
 
-  constexpr auto max_abs() const {
+  __attribute__((always_inline)) constexpr auto max_abs() const {
     static_assert(Attr.RowMaxEn || Attr.GroupMaxEn,
                   "FPATR config max_abs requires RowMax or GroupMax");
     constexpr FixpAttr NewAttr = with_max_abs(Attr);
@@ -2235,7 +2305,7 @@ struct Options {
   }
 
   template <is_local_tile_v Tile>
-  constexpr auto cscale(Tile &Scale) const {
+  __attribute__((always_inline)) constexpr auto cscale(Tile &Scale) const {
     static_assert(std::is_same_v<CScaleTile, NoOperand>,
                   "FPATR CScale tile was already supplied");
     constexpr FixpAttr NewAttr = Attr.cscale_enable();
@@ -2246,7 +2316,7 @@ struct Options {
 
   // CUBE InternalAcc controls (issue: PTO-ISA spec#236). These only change
   // the B.DATR CCTRL bits; operands and all other attributes are carried.
-  constexpr auto raw_acc() const {
+  __attribute__((always_inline)) constexpr auto raw_acc() const {
     static_assert(Attr.CubeCtrl == CubeCtrlNone ||
                       Attr.CubeCtrl == CubeCtrlRawAccAndHint,
                   "CCTRL raw-accumulator bit was already configured");
@@ -2258,7 +2328,7 @@ struct Options {
                                             Quant, Relu, RowIn, RowOut,
                                             GroupOut, CScale);
   }
-  constexpr auto acc_hint() const {
+  __attribute__((always_inline)) constexpr auto acc_hint() const {
     static_assert(Attr.CubeCtrl == CubeCtrlNone ||
                       Attr.CubeCtrl == CubeCtrlRawAccumulator,
                   "CCTRL InternalAcc hint bit was already configured");
@@ -2273,7 +2343,7 @@ struct Options {
 };
 
 template <FixpPreQuantMode Mode = FixpPreQuantMode::None>
-constexpr auto convert() {
+__attribute__((always_inline)) constexpr auto convert() {
   static_assert(is_parameter_free_fixp_pre_quant(Mode),
                 "fixp::convert accepts only parameter-free PreQuant modes");
   constexpr FixpAttr Attr = [] {
@@ -2285,7 +2355,7 @@ constexpr auto convert() {
 }
 
 template <FixpPreQuantMode Mode>
-constexpr auto scalar(uint64_t QuantDescriptor) {
+__attribute__((always_inline)) constexpr auto scalar(uint64_t QuantDescriptor) {
   static_assert(is_scalar_fixp_pre_quant(Mode),
                 "fixp::scalar requires a scalar-parameter PreQuant mode");
   constexpr FixpAttr Attr = [] {
@@ -2298,7 +2368,7 @@ constexpr auto scalar(uint64_t QuantDescriptor) {
 }
 
 template <FixpPreQuantMode Mode, is_local_tile_v Tile>
-constexpr auto vector(Tile &QuantParameter) {
+__attribute__((always_inline)) constexpr auto vector(Tile &QuantParameter) {
   static_assert(is_vector_fixp_pre_quant(Mode),
                 "fixp::vector requires a vector-parameter PreQuant mode");
   constexpr FixpAttr Attr = [] {
@@ -2310,14 +2380,21 @@ constexpr auto vector(Tile &QuantParameter) {
                              nullptr);
 }
 
-constexpr auto keep_acc() { return convert<FixpPreQuantMode::None>(); }
-constexpr auto f16() { return convert<FixpPreQuantMode::F322F16>(); }
-constexpr auto bf16() { return convert<FixpPreQuantMode::F322BF16>(); }
-constexpr auto s8(uint64_t QuantDescriptor) {
+__attribute__((always_inline)) constexpr auto keep_acc() {
+  return convert<FixpPreQuantMode::None>();
+}
+__attribute__((always_inline)) constexpr auto f16() {
+  return convert<FixpPreQuantMode::F322F16>();
+}
+__attribute__((always_inline)) constexpr auto bf16() {
+  return convert<FixpPreQuantMode::F322BF16>();
+}
+__attribute__((always_inline)) constexpr auto s8(uint64_t QuantDescriptor) {
   return scalar<FixpPreQuantMode::QF322S8Pre>(QuantDescriptor);
 }
 
-template <is_local_tile_v Tile> constexpr auto s8(Tile &QuantParameter) {
+template <is_local_tile_v Tile>
+__attribute__((always_inline)) constexpr auto s8(Tile &QuantParameter) {
   return vector<FixpPreQuantMode::VQF322S8Pre>(QuantParameter);
 }
 
@@ -2464,20 +2541,32 @@ public:
   static constexpr int PhysicalRows = SourceTile::PhysicalRows;
   static constexpr int PhysicalCols = SourceTile::PhysicalCols;
 
-  explicit constexpr ReinterpretedTileView(SourceTile &Source)
+  // Views carry references to typed registers, not ordinary ABI values.
+  __attribute__((always_inline)) explicit constexpr
+  ReinterpretedTileView(SourceTile &Source)
       : SourceValue(Source) {}
 
   // Same register carrier as the source (no copy). Only const access is
   // exposed for const sources; the non-const path keeps the same carrier.
-  decltype(auto) data() { return SourceValue.data(); }
-  decltype(auto) data() const { return SourceValue.data(); }
+  __attribute__((always_inline)) decltype(auto) data() { return SourceValue.data(); }
+  __attribute__((always_inline)) decltype(auto) data() const { return SourceValue.data(); }
+
+  __attribute__((always_inline)) void SetValidShape(int rows, int columns) {
+    SourceValue.SetValidShape(rows, columns);
+  }
+
+  template <typename TileLike>
+  __attribute__((always_inline)) void SetValidShape(const TileLike &source) {
+    SourceValue.SetValidShape(source);
+  }
 
   template <int RowMask = ValidRow>
   static constexpr std::enable_if_t<(RowMask > 0), int> GetValidRow() {
     return SourceTile::template GetValidRow<RowMask>();
   }
   template <int RowMask = ValidRow>
-  std::enable_if_t<RowMask == -1, int> GetValidRow() const {
+  __attribute__((always_inline)) std::enable_if_t<RowMask == -1, int>
+  GetValidRow() const {
     return SourceValue.GetValidRow();
   }
   template <int ColMask = ValidCol>
@@ -2485,7 +2574,8 @@ public:
     return SourceTile::template GetValidCol<ColMask>();
   }
   template <int ColMask = ValidCol>
-  std::enable_if_t<ColMask == -1, int> GetValidCol() const {
+  __attribute__((always_inline)) std::enable_if_t<ColMask == -1, int>
+  GetValidCol() const {
     return SourceValue.GetValidCol();
   }
 
@@ -2715,23 +2805,23 @@ public:
   static constexpr int TilesizeCode = Parent::TilesizeCode;
   static constexpr bool IsValidActiveSize = Parent::IsValidActiveSize;
 
-  Subview(Parent &parent, uintptr_t range_base = 0)
+  __attribute__((always_inline)) Subview(Parent &parent, uintptr_t range_base = 0)
       : ParentValue(parent), RangeBaseValue(range_base) {}
 
   // Local sources bind through data(); Shared sources bind through their
   // opaque S-register handle and are emitted as B.IOS by the consumer.
-  decltype(auto) data()
+  __attribute__((always_inline)) decltype(auto) data()
       requires(!is_shared_tile_v<Parent>) { return ParentValue.data(); }
-  decltype(auto) data() const
+  __attribute__((always_inline)) decltype(auto) data() const
       requires(!is_shared_tile_v<Parent>) { return ParentValue.data(); }
-  unsigned long handle()
+  __attribute__((always_inline)) unsigned long handle()
       requires(is_shared_tile_v<Parent>) { return ParentValue.handle(); }
-  unsigned long handle() const
+  __attribute__((always_inline)) unsigned long handle() const
       requires(is_shared_tile_v<Parent>) { return ParentValue.handle(); }
 
-  int GetValidRow() const { return ParentValue.GetValidRow(); }
-  int GetValidCol() const { return ParentValue.GetValidCol(); }
-  uintptr_t GetRangeBase() const { return RangeBaseValue; }
+  __attribute__((always_inline)) int GetValidRow() const { return ParentValue.GetValidRow(); }
+  __attribute__((always_inline)) int GetValidCol() const { return ParentValue.GetValidCol(); }
+  __attribute__((always_inline)) uintptr_t GetRangeBase() const { return RangeBaseValue; }
 
 private:
   Parent &ParentValue;
@@ -2813,36 +2903,36 @@ public:
   static constexpr int TilesizeCode = Parent::TilesizeCode;
   static constexpr bool IsValidActiveSize = Parent::IsValidActiveSize;
 
-  Assemble(Parent &parent, uintptr_t range_base = 0)
+  __attribute__((always_inline)) Assemble(Parent &parent, uintptr_t range_base = 0)
       : ParentValue(parent), RangeBaseValue(range_base) {}
 
   // Local binds through data(); SharedTile binds through handle() (B.IOS).
-  decltype(auto) data()
+  __attribute__((always_inline)) decltype(auto) data()
       requires(!is_shared_tile_v<Parent>) {
     return ParentValue.data();
   }
-  decltype(auto) data() const
+  __attribute__((always_inline)) decltype(auto) data() const
       requires(!is_shared_tile_v<Parent>) {
     return ParentValue.data();
   }
-  unsigned long handle()
+  __attribute__((always_inline)) unsigned long handle()
       requires(is_shared_tile_v<Parent>) {
     return ParentValue.handle();
   }
-  unsigned long handle() const
+  __attribute__((always_inline)) unsigned long handle() const
       requires(is_shared_tile_v<Parent>) {
     return ParentValue.handle();
   }
-  unsigned long &handle_ref()
+  __attribute__((always_inline)) unsigned long &handle_ref()
       requires(is_shared_tile_v<Parent>) {
     return ParentValue.handle_ref();
   }
 
-  int GetValidRow() const { return ParentValue.GetValidRow(); }
-  int GetValidCol() const { return ParentValue.GetValidCol(); }
-  uintptr_t GetRangeBase() const { return RangeBaseValue; }
+  __attribute__((always_inline)) int GetValidRow() const { return ParentValue.GetValidRow(); }
+  __attribute__((always_inline)) int GetValidCol() const { return ParentValue.GetValidCol(); }
+  __attribute__((always_inline)) uintptr_t GetRangeBase() const { return RangeBaseValue; }
 
-  void UpdateAssembledValidShape(int rows, int columns)
+  __attribute__((always_inline)) void UpdateAssembledValidShape(int rows, int columns)
       requires(is_shared_tile_v<Parent>) {
     if constexpr (INIT)
       ParentValue.BeginAssembledValidShape(rows, columns);
@@ -2864,7 +2954,7 @@ private:
 template <std::size_t LengthUnits_ = 0, unsigned OffsetUnits_ = 0,
           typename Parent>
   requires(is_legal_subview_parent_v<Parent>)
-auto subview(Parent &parent)
+__attribute__((always_inline)) auto subview(Parent &parent)
     -> Subview<Parent,
                subview_size_code_for_bytes(
                    LengthUnits_ == 0
@@ -2884,7 +2974,7 @@ auto subview(Parent &parent)
 template <std::size_t LengthUnits_ = 0, unsigned OffsetUnits_ = 0,
           typename Parent>
   requires(is_legal_subview_parent_v<Parent>)
-auto subview(Parent &parent, uintptr_t range_base_units)
+__attribute__((always_inline)) auto subview(Parent &parent, uintptr_t range_base_units)
     -> Subview<Parent,
                subview_size_code_for_bytes(
                    LengthUnits_ == 0
@@ -2903,14 +2993,14 @@ auto subview(Parent &parent, uintptr_t range_base_units)
 
 template <unsigned SubviewSizeCode_, typename Parent>
   requires(is_legal_subview_parent_v<Parent>)
-auto subview_sized(Parent &parent)
+__attribute__((always_inline)) auto subview_sized(Parent &parent)
     -> Subview<Parent, SubviewSizeCode_, 0, 0> {
   return {parent, 0};
 }
 
 template <unsigned SubviewSizeCode_, typename Parent>
   requires(is_legal_subview_parent_v<Parent>)
-auto subview_sized(Parent &parent, uintptr_t range_base)
+__attribute__((always_inline)) auto subview_sized(Parent &parent, uintptr_t range_base)
     -> Subview<Parent, SubviewSizeCode_, 0, AutoRegSrc> {
   return {parent, range_base};
 }
@@ -2936,7 +3026,7 @@ constexpr std::size_t assemble_length_bytes() {
 #define PTO_DEFINE_ASSEMBLE_FACTORY(Name, Init, Last)                         \
   template <std::size_t LengthUnits_ = 0, unsigned OffsetUnits_ = 0,          \
             typename Parent>                                                  \
-  auto Name(Parent &parent)                                                    \
+  __attribute__((always_inline)) auto Name(Parent &parent)                     \
       -> Assemble<Parent,                                                      \
                   Init ? subview_size_code_for_bytes(                          \
                              assemble_length_bytes<LengthUnits_, Parent>())    \
@@ -2952,7 +3042,8 @@ constexpr std::size_t assemble_length_bytes() {
                                                                                \
   template <std::size_t LengthUnits_ = 0, unsigned OffsetUnits_ = 0,          \
             typename Parent>                                                  \
-  auto Name(Parent &parent, uintptr_t range_base_units)                        \
+  __attribute__((always_inline)) auto Name(                                    \
+      Parent &parent, uintptr_t range_base_units)                               \
       -> Assemble<Parent,                                                      \
                   Init ? subview_size_code_for_bytes(                          \
                              assemble_length_bytes<LengthUnits_, Parent>())    \
@@ -2976,35 +3067,35 @@ PTO_DEFINE_ASSEMBLE_FACTORY(assemble_last, false, true)
 // Compatibility aliases for callers using the earlier *_at spelling.
 template <unsigned Offset_, typename Parent>
   requires(is_legal_subview_parent_v<Parent>)
-auto subview_at(Parent &parent)
+__attribute__((always_inline)) auto subview_at(Parent &parent)
     -> decltype(subview<0, Offset_>(parent)) {
   return subview<0, Offset_>(parent);
 }
 
 template <unsigned Offset_, typename Parent>
   requires(is_legal_subview_parent_v<Parent>)
-auto subview_at(Parent &parent, uintptr_t range_base)
+__attribute__((always_inline)) auto subview_at(Parent &parent, uintptr_t range_base)
     -> decltype(subview<0, Offset_>(parent, range_base)) {
   return subview<0, Offset_>(parent, range_base);
 }
 
 template <unsigned SubviewSizeCode_, unsigned Offset_, typename Parent>
   requires(is_legal_subview_parent_v<Parent>)
-auto subview_sized_at(Parent &parent)
+__attribute__((always_inline)) auto subview_sized_at(Parent &parent)
     -> Subview<Parent, SubviewSizeCode_, Offset_, 0> {
   return {parent, 0};
 }
 
 template <unsigned SubviewSizeCode_, unsigned Offset_, typename Parent>
   requires(is_legal_subview_parent_v<Parent>)
-auto subview_sized_at(Parent &parent, uintptr_t range_base)
+__attribute__((always_inline)) auto subview_sized_at(Parent &parent, uintptr_t range_base)
     -> Subview<Parent, SubviewSizeCode_, Offset_, AutoRegSrc> {
   return {parent, range_base};
 }
 
 template <unsigned Offset_, unsigned RegSrc_, typename Parent>
   requires(is_legal_subview_parent_v<Parent>)
-auto subview_at_reg(Parent &parent, uintptr_t range_base = 0)
+__attribute__((always_inline)) auto subview_at_reg(Parent &parent, uintptr_t range_base = 0)
     -> Subview<Parent, Parent::TilesizeCode, Offset_, RegSrc_> {
   return {parent, range_base};
 }
@@ -3012,32 +3103,33 @@ auto subview_at_reg(Parent &parent, uintptr_t range_base = 0)
 template <unsigned SubviewSizeCode_, unsigned Offset_, unsigned RegSrc_,
           typename Parent>
   requires(is_legal_subview_parent_v<Parent>)
-auto subview_sized_at_reg(Parent &parent, uintptr_t range_base = 0)
+__attribute__((always_inline)) auto subview_sized_at_reg(Parent &parent, uintptr_t range_base = 0)
     -> Subview<Parent, SubviewSizeCode_, Offset_, RegSrc_> {
   return {parent, range_base};
 }
 
 template <unsigned OffsetUnits_, typename Parent>
-auto assemble_at(Parent &parent)
+__attribute__((always_inline)) auto assemble_at(Parent &parent)
     -> decltype(assemble<0, OffsetUnits_>(parent)) {
   return assemble<0, OffsetUnits_>(parent);
 }
 
 template <unsigned OffsetUnits_, typename Parent>
-auto assemble_at(Parent &parent, uintptr_t range_base_units)
+__attribute__((always_inline)) auto assemble_at(Parent &parent, uintptr_t range_base_units)
     -> decltype(assemble<0, OffsetUnits_>(parent, range_base_units)) {
   return assemble<0, OffsetUnits_>(parent, range_base_units);
 }
 
 #define PTO_DEFINE_ASSEMBLE_AT_ALIAS(Name)                                    \
   template <unsigned OffsetUnits_, typename Parent>                           \
-  auto Name##_at(Parent &parent)                                               \
+  __attribute__((always_inline)) auto Name##_at(Parent &parent)                  \
       -> decltype(Name<0, OffsetUnits_>(parent)) {                             \
     return Name<0, OffsetUnits_>(parent);                                      \
   }                                                                            \
                                                                                \
   template <unsigned OffsetUnits_, typename Parent>                           \
-  auto Name##_at(Parent &parent, uintptr_t range_base_units)                   \
+  __attribute__((always_inline)) auto Name##_at(                                \
+      Parent &parent, uintptr_t range_base_units)                               \
       -> decltype(Name<0, OffsetUnits_>(parent, range_base_units)) {           \
     return Name<0, OffsetUnits_>(parent, range_base_units);                    \
   }
@@ -3049,14 +3141,14 @@ PTO_DEFINE_ASSEMBLE_AT_ALIAS(assemble_last)
 #undef PTO_DEFINE_ASSEMBLE_AT_ALIAS
 
 template <unsigned OffsetUnits_, unsigned RegSrc_, typename Parent>
-auto assemble_at_reg(Parent &parent, uintptr_t range_base_units = 0)
+__attribute__((always_inline)) auto assemble_at_reg(Parent &parent, uintptr_t range_base_units = 0)
     -> Assemble<Parent, Parent::TilesizeCode, true, false, OffsetUnits_,
                 RegSrc_> {
   return {parent, range_base_units};
 }
 
 template <unsigned OffsetUnits_, unsigned RegSrc_, typename Parent>
-auto assemble_init_last_at_reg(Parent &parent,
+__attribute__((always_inline)) auto assemble_init_last_at_reg(Parent &parent,
                                uintptr_t range_base_units = 0)
     -> Assemble<Parent, Parent::TilesizeCode, true, true, OffsetUnits_,
                 RegSrc_> {
@@ -3064,13 +3156,13 @@ auto assemble_init_last_at_reg(Parent &parent,
 }
 
 template <unsigned OffsetUnits_, unsigned RegSrc_, typename Parent>
-auto assemble_middle_at_reg(Parent &parent, uintptr_t range_base_units = 0)
+__attribute__((always_inline)) auto assemble_middle_at_reg(Parent &parent, uintptr_t range_base_units = 0)
     -> Assemble<Parent, 0, false, false, OffsetUnits_, RegSrc_> {
   return {parent, range_base_units};
 }
 
 template <unsigned OffsetUnits_, unsigned RegSrc_, typename Parent>
-auto assemble_last_at_reg(Parent &parent, uintptr_t range_base_units = 0)
+__attribute__((always_inline)) auto assemble_last_at_reg(Parent &parent, uintptr_t range_base_units = 0)
     -> Assemble<Parent, 0, false, true, OffsetUnits_, RegSrc_> {
   return {parent, range_base_units};
 }
@@ -3140,7 +3232,7 @@ constexpr bool reinterpret_tile_storage_compatible_v =
 
 /// Zero-instruction datatype reinterpret over a Local Tile.
 template <typename NewDType, is_tile_data_v SourceTile>
-inline auto reinterpret_tile(SourceTile &Source) {
+__attribute__((always_inline)) inline auto reinterpret_tile(SourceTile &Source) {
   using OldDType = typename SourceTile::DType;
   static_assert(is_supported_dtype_v<NewDType>,
                 "reinterpret_tile target dtype has no PTO TypeCode");

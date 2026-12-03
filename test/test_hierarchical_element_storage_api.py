@@ -163,7 +163,7 @@ int main() {
                 text=True, capture_output=True,
             )
             self.assertEqual(dumped.returncode, 0, dumped.stderr)
-            stores = re.findall(r"BSTART\.TLSU\s+TSTORE", dumped.stdout)
+            stores = re.findall(r"BSTART(?:\.TLSU\s+|\.)TSTORE\b", dumped.stdout)
             self.assertEqual(len(stores), 2)
             self.assertRegex(dumped.stdout, r"B\.ASSEMBLE")
 
@@ -201,7 +201,7 @@ int main() {
                 text=True, capture_output=True,
             )
             self.assertEqual(dumped.returncode, 0, dumped.stderr)
-            stores = re.findall(r"BSTART\.TLSU\s+TSTORE", dumped.stdout)
+            stores = re.findall(r"BSTART(?:\.TLSU\s+|\.)TSTORE\b", dumped.stdout)
             self.assertEqual(len(stores), 2)
             self.assertRegex(dumped.stdout, r"B\.ASSEMBLE")
 

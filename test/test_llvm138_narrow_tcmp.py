@@ -1,3 +1,4 @@
+import shlex
 import os
 import re
 import shutil
@@ -39,6 +40,8 @@ class LLVM138NarrowTCMPTest(unittest.TestCase):
             "-fenable-matrix", "-O2", "-std=c++20", "-D__linx",
             "-DENABLE_TENSOR_INSTR",
         ]
+
+        cls.flags += shlex.split(os.environ.get('LINX_TEST_CXXFLAGS', ''))
 
     def compile(self, *arguments):
         return subprocess.run(
@@ -104,6 +107,9 @@ class LLVM138NarrowTCMPTest(unittest.TestCase):
                     )
                     self.assertEqual(len(dimensions), 3, match.group())
                     for dimension in dimensions:
+                        # Both constructors set this local shape to one.
+                        # Early inlining must expose it before memory scopes
+                        # make a local wrapper field an irreversible GM load.
                         self.assertRegex(dimension, r"^(?:zero,\s*)?1$")
 
     def test_incompatible_carriers_are_rejected(self):

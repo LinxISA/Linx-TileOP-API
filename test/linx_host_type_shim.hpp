@@ -22,6 +22,10 @@ using __fp32 = float;
 struct __tf32 { unsigned value; };
 struct __hf32 { unsigned value; };
 using __half = _Float16;
+// GCC and older host Clang do not provide the target's BF16 scalar. This
+// substitute is for layout/template checks only, never numerical execution.
+struct PTOTestBF16 { unsigned short value; };
+#define __bf16 PTOTestBF16
 struct __blkc_bf16 { unsigned short value; };
 struct __hif8 { unsigned char value; };
 struct __fp8_e4m3 { unsigned char value; };
@@ -38,6 +42,7 @@ struct __int4x2 { unsigned char value; };
 struct __uint4x2 { unsigned char value; };
 struct __fp16x2 { unsigned value; };
 struct __bf16x2 { unsigned value; };
+#define __bf16x2_STORAGE(d) ((d).value)
 struct __uint16x2 { unsigned value; };
 struct __int16x2 { unsigned value; };
 struct __fp8_e4m3x4 { unsigned value; };

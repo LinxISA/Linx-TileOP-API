@@ -79,8 +79,10 @@ depends on the target implementing that scalar conversion contract.
 
 Other normal type pairs and non-default address spaces produce an API
 diagnostic on Janus, including through both `linx_cvt_as` signatures.
-All packed/package and P2P conversions are unsupported, including
-`linx_cvt_packed`, `linx_cvt_package`, and `linx_cvt_package_as`.
+The Janus scalar FP32-to-S32 path rejects packed/package and P2P pairs.
+The independently supported FP32-pair-to-BF16x2 API from #329 remains
+available; see [packed BF16 migration](migration/legacy-simt-packed-bf16.md). Other packed pairs require
+the verified legacy SIMT contract.
 Use the separately documented `TCVT` API for supported Local Tile conversions;
 its shape, capacity and type rules still apply.
 
@@ -109,19 +111,25 @@ them to the ASL public conversion decoder. Translate by the intended
 behavior and reject modes absent from the destination space. Header
 static assertions preserve the historical selector values.
 
-Legacy `v.cvt` overloads require a compiler that defines `__linx_simt=1`
-for an explicitly selected SIMT target. The minimum capability implementation
-is companion [LLVM #167](https://github.com/LinxISA/llvm-project/pull/167)
-at `9079465fafb4ec6bcd6d26a29dae41c08021365c` (or a compiler containing
-equivalent changes). Janus remains scalar; target feature overrides must
-make the compiler macro agree with its selected features.
+Legacy `v.cvt` overloads require compiler-defined `__linx_simt_contract>=1`
+and `__linx_simt=1` on an explicitly selected SIMT target. The minimum
+versioned capability is [LLVM #168](https://github.com/LinxISA/llvm-project/pull/168)
+at `69ccb1fa1bdf8ab007ec15a808718ef5a20154c1` (or equivalent changes).
+LLVM #167 supplies only the older unversioned macro; it is insufficient
+for the verified legacy APIs adopted by #329. Janus remains scalar; feature
+overrides must make the compiler macros agree with selected features.
 
-Compilers without this capability macro, including the existing required
-CI pin `b19e8c0e184cd7e3a1fa5ab57b368cbf978c3aa8`, select the restricted
+Compilers without this versioned capability, including the required
+CI pin `78fd9590d758a15287906794a4cbe71b6fc373ef`, select the restricted
 Janus implementation. This also applies to older SIMT compilers: upgrade
 to the capability implementation before using legacy SIMT conversions.
-Do not define the macro manually. A separate CI job tests the companion
-compiler's macro and IR matrix; the original pin still tests fallback.
+Do not define these macros manually. The required gate runs the macro/IR
+matrix, verifies restricted fallback on older compilers, and explicitly
+skips the unavailable versioned capability. A separate required job builds
+the exact LLVM #168 compiler and requires its macro/IR matrix to pass. Set
+`PTO_CVT_REQUIRE_SIMT_CAPABILITY=1` when validating a companion compiler
+to make missing capability fail. The matrix tests actual compiler-produced
+SIMT and feature overrides whenever the versioned capability is present.
 
 ## Verification
 

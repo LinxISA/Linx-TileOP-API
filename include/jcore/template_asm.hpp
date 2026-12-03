@@ -2,6 +2,7 @@
 #define TEMPLATE_ASM_HPP
 
 #include <cassert>
+#include "common/pto_packed_bf16.hpp"
 
 #include "common/pto_tile.hpp"
 #include "common/pto_select.hpp"
@@ -35,6 +36,11 @@ atomic_tstore_carrier(const Predicate<Basis> &);
   ".elseif %c[RMode] == 7\nB.DATR %D[__pto_DstType], RHB" SUFFIX                \
   ".endif\n"
 
+// Comparison layouts are inherited from the source descriptor. Unlike
+// arithmetic TEPL, TCMP/TCMPS require B.DATR.Layout=NORM even for CUBE.
+#define PTO_COMPARE_LAYOUT_ASM(MODE) \
+  "B.DATR Zero, " #MODE "\n"
+
 // PTO-ISA #291: a TEPL tile operation selects its Local operand layout through
 // B.DATR.Layout, so a CUBE_M16/M32 operand keeps its physical CUBE
 // representation instead of collapsing to the NORM (RowMajor) default. This
@@ -45,11 +51,6 @@ atomic_tstore_carrier(const Predicate<Basis> &);
 // tiles keep their historical encoding. The pad value is spelled out because
 // an explicit B.DATR encodes every field; Null is the same padding an omitted
 // B.DATR selects for a pad-value operation.
-#define PTO_COMPARE_LAYOUT_ASM(MODE)                                          \
-  ".if %c[ElemLayout] == 29\nB.DATR CUBE_M32.normal, Zero, " #MODE "\n"      \
-  ".elseif %c[ElemLayout] == 31\nB.DATR CUBE_M16.normal, Zero, " #MODE "\n"  \
-  ".else\nB.DATR Zero, " #MODE "\n.endif\n"
-
 #define PTO_ELEMENTWISE_LAYOUT_ASM                                             \
   ".if %c[ElemLayout] == 29\nB.DATR CUBE_M32, Null\n"                          \
   ".elseif %c[ElemLayout] == 31\nB.DATR CUBE_M16, Null\n"                      \
@@ -224,7 +225,8 @@ void TCVT_T(tile_shape_out &dst, tile_shape_in &src) {
   static_assert(is_legal_tcvt_datatype_pair(
                     type_traits<typename tile_shape_in::DType>::TypeCode,
                     type_traits<typename tile_shape_out::DType>::TypeCode),
-                "Illegal TCVT datatype pair: RCPE6M2 is source-only and "
+                "Illegal TCVT datatype pair: HiF4X2 is not a standalone TCVT type; "
+                "RCPE6M2 is source-only and "
                 "converts only to FP16/BF16 (pto-spec#322)");
   static_assert(
       !(RMode == LINX_RTO &&
@@ -326,29 +328,31 @@ asm volatile(
   } else {
     static_assert(!tile_shape_out::IsCubeLayout,
                   "TCVT to a CUBE layout requires a CUBE_M16/M32 source");
-    // PTO ISA (PTO-TILE-TCVT legality): "Source and destination have equal
-    // Row, Col, ValidRow, and ValidCol. Their capacities and packing
-    // independently match their own DataTypes." Row/Col are the
-    // capacity-derived physical dimensions
-    // (DerivedTileRows = capacity*8 / (Col * elementBits),
-    // asl/tile/model/shape/rows-columns.asl), NOT the C++ logical Rows/Cols
-    // of the Tile type. A narrowing conversion (e.g. bf16 -> e8m0 [Rows,1])
-    // pads the destination to the 128B minimum TSize, which doubles its
-    // capacity-derived rows; the ISA-legal encoding declares a wider
-    // physical column on both sides (Col=2 keeps the derived rows equal
-    // while ValidCol stays 1). Enforce the ISA condition directly instead
-    // of requiring bitwise-identical C++ Rows/Cols (issue #42).
-    constexpr int SrcDerivedRows =
-        (tile_shape_in::StorageBytes * 8) /
-        (tile_shape_in::Cols *
-         type_traits<typename tile_shape_in::DType>::bits);
-    constexpr int DstDerivedRows =
-        (tile_shape_out::StorageBytes * 8) /
-        (tile_shape_out::Cols *
-         type_traits<typename tile_shape_out::DType>::bits);
-    static_assert(SrcDerivedRows == DstDerivedRows,
+    // PTO-TCVT-CONTRACT-001 preserves physical Row/Col. Packed FP4 uses
+    // logical 4-bit elements with row-local pair padding. TLOAD and ordinary
+    // producers derive source physical rows from the allocation, including its
+    // capacity tail. Odd-column TCVT preserves those source rows and requires
+    // destination capacity to contain them; power-of-two profiles require exact
+    // equality of capacity-derived rows. A previous odd-column TCVT may
+    // preserve fewer rows; using the full source allocation here is conservative.
+    constexpr int SrcDerivedRows = ordinary_tcvt_physical_rows_v<tile_shape_in>;
+    constexpr int DstDerivedRows = ordinary_tcvt_physical_rows_v<tile_shape_out>;
+    static_assert(ordinary_tcvt_columns_legal_v<tile_shape_in> &&
+                      ordinary_tcvt_columns_legal_v<tile_shape_out>,
+                  "ordinary TCVT non-power-of-two columns require FP32/FP16/BF16 or packed FP4");
+    static_assert(tile_shape_in::Cols == tile_shape_out::Cols,
+                  "ordinary TCVT source and destination physical columns must match");
+    static_assert(SrcDerivedRows > 0 && DstDerivedRows > 0,
+                  "ordinary TCVT complete row storage must fit TSize");
+    constexpr bool HasCapacityTail =
+        ordinary_tcvt_has_capacity_tail_v<tile_shape_in> &&
+        ordinary_tcvt_has_capacity_tail_v<tile_shape_out>;
+    static_assert(!HasCapacityTail || SrcDerivedRows <= DstDerivedRows,
+                  "ordinary TCVT destination capacity must contain the source "
+                  "descriptor physical rows, including the producer capacity tail");
+    static_assert(HasCapacityTail || SrcDerivedRows == DstDerivedRows,
                   "ordinary TCVT source and destination must have equal "
-                  "capacity-derived physical Rows (ISA PTO-TILE-TCVT: "
+                  "physical Rows (ISA PTO-TILE-TCVT: "
                   "DerivedTileRows(capacity, Col, dtype) must match; for a "
                   "narrowing dtype, declare a wider physical Col on both "
                   "sides, e.g. [Rows,2] with ValidCol=1, so the 128B "
@@ -1706,7 +1710,7 @@ asm volatile(
 
 #include "jcore/ScalarCvt.hpp"
 
-// Preserve the names published by this header for existing callers.
+// Preserve historical global names through the public API.
 using pto::LinxSat;
 using pto::LINX_NOSAT;
 using pto::LINX_SAT;
@@ -1714,7 +1718,53 @@ using pto::detail::linx_cvt_false;
 using pto::detail::linx_valid_rmode;
 using pto::detail::linx_valid_sat;
 
-#if defined(__linx_simt) && __linx_simt
+namespace pto::detail {
+// Janus scalar entry points deliberately share one support matrix. No packed,
+// P2P or address-space overload can fall through to legacy SIMT assembly.
+template <int RMode, int Sat, class Dst, class Src>
+LINX_CVT_INLINE void janus_scalar_cvt(Dst &dst, const Src &src) {
+  static_assert(pto::detail::linx_valid_rmode<RMode>::value, "invalid cvt RMode");
+  static_assert(pto::detail::linx_valid_sat<Sat>::value, "invalid cvt Sat");
+  // Remove only cv qualifiers for type matching. The references retain
+  // their qualifiers and address spaces through the actual load and store.
+  if constexpr (std::is_same_v<std::remove_cv_t<Dst>, int32_t> &&
+                std::is_same_v<std::remove_cv_t<Src>, float>) {
+    if constexpr (std::is_const_v<Dst>) {
+      static_assert(!std::is_const_v<Dst>, "Janus linx_cvt destination must be writable");
+    } else if constexpr (pto::detail::linx_valid_rmode<RMode>::value &&
+                         pto::detail::linx_valid_sat<Sat>::value) {
+      dst = pto::detail::scalar_cvt_f32_s32<RMode, Sat>(src);
+    }
+  } else {
+    static_assert(pto::detail::linx_cvt_false<Dst, Src>::value,
+                  "Janus linx_cvt supports only FP32 to S32 in the default "
+                  "address space; use TCVT for supported Local Tile conversions");
+  }
+}
+
+} // namespace pto::detail
+
+// Translation-unit capability, supplied by Clang from the selected CPU and
+// final target features. Missing markers on older compilers fail closed.
+// Function attributes such as __vec__ do not change preprocessor capabilities.
+namespace pto::detail {
+#if defined(__linx_simt_contract) && __linx_simt_contract >= 1 && \
+    defined(__linx_simt) && __linx_simt
+inline constexpr bool legacy_simt_enabled = true;
+#else
+inline constexpr bool legacy_simt_enabled = false;
+#endif
+
+template <int>
+struct legacy_simt_available {
+  static constexpr bool value = legacy_simt_enabled;
+};
+} // namespace pto::detail
+
+#define PTO_LEGACY_SIMT_DIAGNOSTIC                                            \
+  "legacy SIMT conversion/BF16 API unavailable on Janus or an unverified "     \
+  "target; use supported Tile TCVT/TADD APIs or an explicit packed scalar "    \
+  "implementation (TileOP issue #325)"
 
 #define LINX_CVT_ASM(SRC_TYPE, DST_TYPE, SRC_REG, DST_REG, RMODE, SAT)        \
   "v.cvt." SRC_TYPE "2" DST_TYPE " %1." SRC_REG LINX_CVT_DST_PREFIX DST_REG   \
@@ -1746,7 +1796,10 @@ using pto::detail::linx_valid_sat;
   do {                                                                        \
     static_assert(linx_valid_rmode<RMODE>::value, "invalid cvt RMode");       \
     static_assert(linx_valid_sat<SAT>::value, "invalid cvt Sat");             \
-    if constexpr ((RMODE) == LINX_RNONE && (SAT) == LINX_NOSAT) {             \
+    if constexpr (!pto::detail::legacy_simt_enabled) {                        \
+      static_assert(pto::detail::legacy_simt_available<RMODE>::value,          \
+                    PTO_LEGACY_SIMT_DIAGNOSTIC);                              \
+    } else if constexpr ((RMODE) == LINX_RNONE && (SAT) == LINX_NOSAT) {      \
       LINX_CVT_EMIT_NORMAL(SRC_TYPE, DST_TYPE, SRC_REG, DST_REG,              \
                            DST_STORAGE, SRC_STORAGE, DST, SRC,                \
                            "RNONE", "nosat");                                 \
@@ -1819,7 +1872,10 @@ using pto::detail::linx_valid_sat;
   do {                                                                        \
     static_assert(linx_valid_rmode<RMODE>::value, "invalid cvt RMode");       \
     static_assert(linx_valid_sat<SAT>::value, "invalid cvt Sat");             \
-    if constexpr ((RMODE) == LINX_RNONE && (SAT) == LINX_NOSAT) {             \
+    if constexpr (!pto::detail::legacy_simt_enabled) {                        \
+      static_assert(pto::detail::legacy_simt_available<RMODE>::value,          \
+                    PTO_LEGACY_SIMT_DIAGNOSTIC);                              \
+    } else if constexpr ((RMODE) == LINX_RNONE && (SAT) == LINX_NOSAT) {      \
       LINX_CVT_EMIT_PACKED(SRC_TYPE, DST_TYPE, SRC_REG, DST_REG,              \
                            DST_STORAGE, SRC_STORAGE, DST, SRC0, SRC1,         \
                            "RNONE", "nosat");                                 \
@@ -1887,9 +1943,12 @@ using pto::detail::linx_valid_sat;
   } while (0)
 
 template <int RMode = LINX_RNONE, int Sat = LINX_NOSAT, class Dst, class Src>
-LINX_CVT_INLINE void linx_cvt(Dst &, const Src &) {
-  static_assert(linx_cvt_false<Dst, Src>::value,
-                "unsupported linx_cvt(dst, src) type pair");
+LINX_CVT_INLINE void linx_cvt(Dst &dst, const Src &src) {
+  if constexpr (!pto::detail::legacy_simt_enabled)
+    pto::detail::janus_scalar_cvt<RMode, Sat>(dst, src);
+  else
+    static_assert(linx_cvt_false<Dst, Src>::value,
+                  "unsupported linx_cvt(dst, src) type pair");
 }
 
 template <int RMode = LINX_RNONE, int Sat = LINX_NOSAT,
@@ -1903,8 +1962,12 @@ LINX_CVT_INLINE void linx_cvt_packed(Dst &, const Src0 &, const Src1 &) {
                         SRC_CPP, SRC_TYPE, SRC_REG, SRC_STORAGE)              \
   template <int RMode = LINX_RNONE, int Sat = LINX_NOSAT>                     \
   LINX_CVT_INLINE void linx_cvt(DST_CPP &dst, const SRC_CPP &src) {           \
-    LINX_CVT_DISPATCH_NORMAL(RMode, Sat, SRC_TYPE, DST_TYPE, SRC_REG,         \
-                             DST_REG, DST_STORAGE, SRC_STORAGE, dst, src);    \
+    if constexpr (!pto::detail::legacy_simt_enabled) {                        \
+      pto::detail::janus_scalar_cvt<RMode, Sat>(dst, src);                     \
+    } else {                                                                 \
+      LINX_CVT_DISPATCH_NORMAL(RMode, Sat, SRC_TYPE, DST_TYPE, SRC_REG,       \
+                               DST_REG, DST_STORAGE, SRC_STORAGE, dst, src); \
+    }                                                                        \
   }
 
 #define LINX_DEFINE_CVT_PACKED(DST_CPP, DST_TYPE, DST_REG, DST_STORAGE,       \
@@ -1913,9 +1976,15 @@ LINX_CVT_INLINE void linx_cvt_packed(Dst &, const Src0 &, const Src1 &) {
   LINX_CVT_INLINE void linx_cvt_packed(DST_CPP &dst,                          \
                                        const SRC_CPP &src0,                   \
                                        const SRC_CPP &src1) {                 \
-    LINX_CVT_DISPATCH_PACKED(RMode, Sat, SRC_TYPE, DST_TYPE, SRC_REG,         \
-                             DST_REG, DST_STORAGE, SRC_STORAGE, dst,          \
-                             src0, src1);                                     \
+    if constexpr (!pto::detail::legacy_simt_enabled &&                        \
+                  std::is_same_v<DST_CPP, __bf16x2> &&                        \
+                  std::is_same_v<SRC_CPP, float>) {                           \
+      pto::detail::packed_bf16_convert<RMode, Sat>(dst, src0, src1);          \
+    } else {                                                                  \
+      LINX_CVT_DISPATCH_PACKED(RMode, Sat, SRC_TYPE, DST_TYPE, SRC_REG,       \
+                               DST_REG, DST_STORAGE, SRC_STORAGE, dst,        \
+                               src0, src1);                                   \
+    }                                                                         \
   }
 
 #define LINX_FOR_EACH_NORMAL_SRC(M, DST_CPP, DST_TYPE, DST_REG, DST_STORAGE)  \
@@ -2315,43 +2384,6 @@ LINX_CVT_INLINE void linx_cvt_packed(__bf16x2 &dst,
 
 #endif  // PTO_LINX_HOST_CXX
 
-#else
-
-// Janus scalar entry points deliberately share one support matrix. No packed,
-// P2P or address-space overload can fall through to legacy SIMT assembly.
-template <int RMode = LINX_RNONE, int Sat = LINX_NOSAT, class Dst, class Src>
-LINX_CVT_INLINE void linx_cvt(Dst &dst, const Src &src) {
-  static_assert(pto::detail::linx_valid_rmode<RMode>::value, "invalid cvt RMode");
-  static_assert(pto::detail::linx_valid_sat<Sat>::value, "invalid cvt Sat");
-  // Remove only cv qualifiers for type matching. The references retain
-  // their qualifiers and address spaces through the actual load and store.
-  if constexpr (std::is_same_v<std::remove_cv_t<Dst>, int32_t> &&
-                std::is_same_v<std::remove_cv_t<Src>, float>) {
-    if constexpr (std::is_const_v<Dst>) {
-      static_assert(!std::is_const_v<Dst>, "Janus linx_cvt destination must be writable");
-    } else if constexpr (pto::detail::linx_valid_rmode<RMode>::value &&
-                         pto::detail::linx_valid_sat<Sat>::value) {
-      dst = pto::detail::scalar_cvt_f32_s32<RMode, Sat>(src);
-    }
-  } else {
-    static_assert(pto::detail::linx_cvt_false<Dst, Src>::value,
-                  "Janus linx_cvt supports only FP32 to S32 in the default "
-                  "address space; use TCVT for supported Local Tile conversions");
-  }
-}
-
-template <int RMode = LINX_RNONE, int Sat = LINX_NOSAT,
-          class Dst, class Src0, class Src1>
-LINX_CVT_INLINE void linx_cvt_packed(Dst &, const Src0 &, const Src1 &) {
-  static_assert(pto::detail::linx_valid_rmode<RMode>::value, "invalid cvt RMode");
-  static_assert(pto::detail::linx_valid_sat<Sat>::value, "invalid cvt Sat");
-  static_assert(pto::detail::linx_cvt_false<Dst, Src0, Src1>::value,
-                "Janus linx_cvt_packed is unsupported; use TCVT for "
-                "supported Local Tile conversions");
-}
-
-#endif // __linx_simt
-
 template <class Dst, class Src>
 LINX_CVT_INLINE Dst linx_cvt_as(const Src &src) {
   Dst dst;
@@ -2475,7 +2507,10 @@ enum BlkvBf16Sat {
   do {                                                                        \
     static_assert((RMODE) >= 0 && (RMODE) <= 7, "invalid bf16 RMode");        \
     static_assert((SAT) == 0 || (SAT) == 1, "invalid bf16 Sat");              \
-    if constexpr ((RMODE) == 0 && (SAT) == 0) {                               \
+    if constexpr (!pto::detail::legacy_simt_enabled) {                        \
+      static_assert(pto::detail::legacy_simt_available<RMODE>::value,          \
+                    PTO_LEGACY_SIMT_DIAGNOSTIC);                              \
+    } else if constexpr ((RMODE) == 0 && (SAT) == 0) {                        \
       EMIT(__VA_ARGS__, "RNONE", "nosat");                                    \
     } else if constexpr ((RMODE) == 0 && (SAT) == 1) {                        \
       EMIT(__VA_ARGS__, "RNONE", "sat");                                      \
@@ -2514,6 +2549,9 @@ enum BlkvBf16Sat {
   template <int RMode = BLKV_RNONE, int Sat = BLKV_NOSAT, class Src>         \
   BLKV_BF16_INLINE void blkv_bf16_##NAME(__bf16 &dst,                         \
                                          const Src &src) {                    \
+    static_assert(                                                            \
+        std::is_same_v<Src, __bf16>,                                          \
+        "BF16 arithmetic requires matching BF16 operand types");              \
     BLKV_BF16_DISPATCH_RMODE_SAT(RMode, Sat, BLKV_BF16_EMIT_UNARY,            \
                                  OP, dst, src);                               \
   }                                                                           \
@@ -2531,6 +2569,10 @@ enum BlkvBf16Sat {
   BLKV_BF16_INLINE void blkv_bf16_##NAME(__bf16 &dst,                         \
                                          const SrcL &src_l,                   \
                                          const SrcR &src_r) {                 \
+    static_assert(                                                            \
+        std::is_same_v<SrcL, __bf16> &&                                       \
+        std::is_same_v<SrcR, __bf16>,                                         \
+        "BF16 arithmetic requires matching BF16 operand types");              \
     BLKV_BF16_DISPATCH_RMODE_SAT(RMode, Sat, BLKV_BF16_EMIT_BINARY,           \
                                  OP, dst, src_l, src_r);                      \
   }                                                                           \
@@ -2551,6 +2593,11 @@ enum BlkvBf16Sat {
                                          const SrcL &src_l,                   \
                                          const SrcR &src_r,                   \
                                          const SrcA &src_a) {                 \
+    static_assert(                                                            \
+        std::is_same_v<SrcL, __bf16> &&                                       \
+        std::is_same_v<SrcR, __bf16> &&                                       \
+        std::is_same_v<SrcA, __bf16>,                                         \
+        "BF16 arithmetic requires matching BF16 operand types");              \
     BLKV_BF16_DISPATCH_RMODE_SAT(RMode, Sat, BLKV_BF16_EMIT_TERNARY,          \
                                  OP, dst, src_l, src_r, src_a);               \
   }                                                                           \
@@ -2629,7 +2676,15 @@ template <class SrcL, class SrcR>
 BLKV_BF16_INLINE void blkv_bf16_fmax(__bf16 &dst,
                                      const SrcL &src_l,
                                      const SrcR &src_r) {
-  BLKV_BF16_EMIT_FMAX(dst, src_l, src_r);
+  static_assert(std::is_same_v<SrcL, __bf16> &&
+                    std::is_same_v<SrcR, __bf16>,
+                "BF16 arithmetic requires matching BF16 operand types");
+  static_assert(pto::detail::legacy_simt_enabled ||
+                    linx_cvt_false<SrcL, SrcR>::value,
+                PTO_LEGACY_SIMT_DIAGNOSTIC);
+  if constexpr (pto::detail::legacy_simt_enabled) {
+    BLKV_BF16_EMIT_FMAX(dst, src_l, src_r);
+  }
 }
 
 template <class SrcL, class SrcR>
@@ -2654,15 +2709,27 @@ BLKV_DEFINE_BF16_TERNARY_ALIAS(madd, fmadd)
 BLKV_DEFINE_BF16_TERNARY_ALIAS(fmmad, fmadd)
 BLKV_DEFINE_BF16_TERNARY_ALIAS(msub, fmsub)
 
+template <int LegacyTarget = 0>
 BLKV_BF16_INLINE void blkv_bf16_max(__bf16 &dst,
                                     const __bf16 &src_l,
                                     const __bf16 &src_r) {
-  blkv_bf16_fmax(dst, src_l, src_r);
+  static_assert(pto::detail::legacy_simt_available<LegacyTarget>::value,
+                PTO_LEGACY_SIMT_DIAGNOSTIC);
+  if constexpr (pto::detail::legacy_simt_enabled) {
+    blkv_bf16_fmax(dst, src_l, src_r);
+  }
 }
 
+template <int LegacyTarget = 0>
 BLKV_BF16_INLINE __bf16 blkv_bf16_max(const __bf16 &src_l,
                                       const __bf16 &src_r) {
-  return blkv_bf16_fmax(src_l, src_r);
+  static_assert(pto::detail::legacy_simt_available<LegacyTarget>::value,
+                PTO_LEGACY_SIMT_DIAGNOSTIC);
+  if constexpr (pto::detail::legacy_simt_enabled) {
+    return blkv_bf16_fmax(src_l, src_r);
+  } else {
+    return {};
+  }
 }
 
 //===----------------------------------------------------------------------===//
@@ -2713,19 +2780,27 @@ BLKV_BF16_INLINE __bf16 blkv_bf16_max(const __bf16 &src_l,
 
 #define BLKV_BF16X2_EMIT_FMAX(DST, SRC_L, SRC_R)                              \
   asm volatile("v.fmax %1.bfx2, %2.bfx2" BLKV_BF16X2_DST_PREFIX "\n"          \
-               : "=vr"(BLKV_BF16X2_STORAGE(DST))                             \
+               : "=vr"(BLKV_BF16X2_STORAGE(DST))                              \
                : "vr"(BLKV_BF16X2_STORAGE(SRC_L)),                            \
                  "vr"(BLKV_BF16X2_STORAGE(SRC_R)))
 
 #define BLKV_DEFINE_BF16X2_UNARY(NAME, OP)                                    \
-  template <int RMode = BLKV_RNONE, int Sat = BLKV_NOSAT, class Src>         \
+  template <int RMode = BLKV_RNONE, int Sat = BLKV_NOSAT, class Src>          \
   BLKV_BF16_INLINE void blkv_bf16x2_##NAME(BLKV_BF16X2_TYPE &dst,             \
                                            const Src &src) {                  \
-    BLKV_BF16_DISPATCH_RMODE_SAT(RMode, Sat, BLKV_BF16X2_EMIT_UNARY,          \
-                                 OP, dst, src);                               \
+    static_assert(                                                            \
+        std::is_same_v<Src, BLKV_BF16X2_TYPE>,                                \
+        "BF16 arithmetic requires matching BF16 operand types");              \
+    if constexpr (!pto::detail::legacy_simt_enabled) {                        \
+      dst = pto::detail::packed_bf16_unary<                                   \
+          pto::detail::packed_bf16_op::NAME, RMode, Sat>(src);                \
+    } else {                                                                  \
+      BLKV_BF16_DISPATCH_RMODE_SAT(RMode, Sat, BLKV_BF16X2_EMIT_UNARY,        \
+                                   OP, dst, src);                             \
+    }                                                                         \
   }                                                                           \
                                                                               \
-  template <int RMode = BLKV_RNONE, int Sat = BLKV_NOSAT, class Src>         \
+  template <int RMode = BLKV_RNONE, int Sat = BLKV_NOSAT, class Src>          \
   BLKV_BF16_INLINE BLKV_BF16X2_TYPE blkv_bf16x2_##NAME(const Src &src) {      \
     BLKV_BF16X2_TYPE dst;                                                     \
     blkv_bf16x2_##NAME<RMode, Sat>(dst, src);                                 \
@@ -2733,16 +2808,25 @@ BLKV_BF16_INLINE __bf16 blkv_bf16_max(const __bf16 &src_l,
   }
 
 #define BLKV_DEFINE_BF16X2_BINARY(NAME, OP)                                   \
-  template <int RMode = BLKV_RNONE, int Sat = BLKV_NOSAT,                    \
+  template <int RMode = BLKV_RNONE, int Sat = BLKV_NOSAT,                     \
             class SrcL, class SrcR>                                           \
   BLKV_BF16_INLINE void blkv_bf16x2_##NAME(BLKV_BF16X2_TYPE &dst,             \
                                            const SrcL &src_l,                 \
                                            const SrcR &src_r) {               \
-    BLKV_BF16_DISPATCH_RMODE_SAT(RMode, Sat, BLKV_BF16X2_EMIT_BINARY,         \
-                                 OP, dst, src_l, src_r);                      \
+    static_assert(                                                            \
+        std::is_same_v<SrcL, BLKV_BF16X2_TYPE> &&                             \
+        std::is_same_v<SrcR, BLKV_BF16X2_TYPE>,                               \
+        "BF16 arithmetic requires matching BF16 operand types");              \
+    if constexpr (!pto::detail::legacy_simt_enabled) {                        \
+      dst = pto::detail::packed_bf16_binary<                                  \
+          pto::detail::packed_bf16_op::NAME, RMode, Sat>(src_l, src_r);       \
+    } else {                                                                  \
+      BLKV_BF16_DISPATCH_RMODE_SAT(RMode, Sat, BLKV_BF16X2_EMIT_BINARY,       \
+                                   OP, dst, src_l, src_r);                    \
+    }                                                                         \
   }                                                                           \
                                                                               \
-  template <int RMode = BLKV_RNONE, int Sat = BLKV_NOSAT,                    \
+  template <int RMode = BLKV_RNONE, int Sat = BLKV_NOSAT,                     \
             class SrcL, class SrcR>                                           \
   BLKV_BF16_INLINE BLKV_BF16X2_TYPE blkv_bf16x2_##NAME(const SrcL &src_l,     \
                                                        const SrcR &src_r) {   \
@@ -2751,18 +2835,28 @@ BLKV_BF16_INLINE __bf16 blkv_bf16_max(const __bf16 &src_l,
     return dst;                                                               \
   }
 
-#define BLKV_DEFINE_BF16X2_TERNARY(NAME, OP)                                 \
-  template <int RMode = BLKV_RNONE, int Sat = BLKV_NOSAT,                    \
+#define BLKV_DEFINE_BF16X2_TERNARY(NAME, OP)                                  \
+  template <int RMode = BLKV_RNONE, int Sat = BLKV_NOSAT,                     \
             class SrcL, class SrcR, class SrcA>                               \
   BLKV_BF16_INLINE void blkv_bf16x2_##NAME(BLKV_BF16X2_TYPE &dst,             \
                                            const SrcL &src_l,                 \
                                            const SrcR &src_r,                 \
                                            const SrcA &src_a) {               \
-    BLKV_BF16_DISPATCH_RMODE_SAT(RMode, Sat, BLKV_BF16X2_EMIT_TERNARY,        \
-                                 OP, dst, src_l, src_r, src_a);               \
+    static_assert(                                                            \
+        std::is_same_v<SrcL, BLKV_BF16X2_TYPE> &&                             \
+        std::is_same_v<SrcR, BLKV_BF16X2_TYPE> &&                             \
+        std::is_same_v<SrcA, BLKV_BF16X2_TYPE>,                               \
+        "BF16 arithmetic requires matching BF16 operand types");              \
+    if constexpr (!pto::detail::legacy_simt_enabled) {                        \
+      dst = pto::detail::packed_bf16_ternary<                                 \
+          pto::detail::packed_bf16_op::NAME, RMode, Sat>(src_l, src_r, src_a);\
+    } else {                                                                  \
+      BLKV_BF16_DISPATCH_RMODE_SAT(RMode, Sat, BLKV_BF16X2_EMIT_TERNARY,      \
+                                   OP, dst, src_l, src_r, src_a);             \
+    }                                                                         \
   }                                                                           \
                                                                               \
-  template <int RMode = BLKV_RNONE, int Sat = BLKV_NOSAT,                    \
+  template <int RMode = BLKV_RNONE, int Sat = BLKV_NOSAT,                     \
             class SrcL, class SrcR, class SrcA>                               \
   BLKV_BF16_INLINE BLKV_BF16X2_TYPE                                           \
   blkv_bf16x2_##NAME(const SrcL &src_l,                                       \
@@ -2774,20 +2868,20 @@ BLKV_BF16_INLINE __bf16 blkv_bf16_max(const __bf16 &src_l,
   }
 
 #define BLKV_DEFINE_BF16X2_UNARY_ALIAS(ALIAS, TARGET)                         \
-  template <int RMode = BLKV_RNONE, int Sat = BLKV_NOSAT>                    \
+  template <int RMode = BLKV_RNONE, int Sat = BLKV_NOSAT>                     \
   BLKV_BF16_INLINE void blkv_bf16x2_##ALIAS(BLKV_BF16X2_TYPE &dst,            \
                                             const BLKV_BF16X2_TYPE &src) {    \
     blkv_bf16x2_##TARGET<RMode, Sat>(dst, src);                               \
   }                                                                           \
                                                                               \
-  template <int RMode = BLKV_RNONE, int Sat = BLKV_NOSAT>                    \
+  template <int RMode = BLKV_RNONE, int Sat = BLKV_NOSAT>                     \
   BLKV_BF16_INLINE BLKV_BF16X2_TYPE                                           \
   blkv_bf16x2_##ALIAS(const BLKV_BF16X2_TYPE &src) {                          \
     return blkv_bf16x2_##TARGET<RMode, Sat>(src);                             \
   }
 
 #define BLKV_DEFINE_BF16X2_BINARY_ALIAS(ALIAS, TARGET)                        \
-  template <int RMode = BLKV_RNONE, int Sat = BLKV_NOSAT>                    \
+  template <int RMode = BLKV_RNONE, int Sat = BLKV_NOSAT>                     \
   BLKV_BF16_INLINE void blkv_bf16x2_##ALIAS(BLKV_BF16X2_TYPE &dst,            \
                                             const BLKV_BF16X2_TYPE &src_l,    \
                                             const BLKV_BF16X2_TYPE &src_r) {  \
@@ -2839,7 +2933,14 @@ template <class SrcL, class SrcR>
 BLKV_BF16_INLINE void blkv_bf16x2_fmax(BLKV_BF16X2_TYPE &dst,
                                        const SrcL &src_l,
                                        const SrcR &src_r) {
-  BLKV_BF16X2_EMIT_FMAX(dst, src_l, src_r);
+  static_assert(std::is_same_v<SrcL, BLKV_BF16X2_TYPE> &&
+                    std::is_same_v<SrcR, BLKV_BF16X2_TYPE>,
+                "BF16 arithmetic requires matching BF16 operand types");
+  if constexpr (pto::detail::legacy_simt_enabled) {
+    BLKV_BF16X2_EMIT_FMAX(dst, src_l, src_r);
+  } else {
+    dst = pto::detail::packed_bf16_max(src_l, src_r);
+  }
 }
 
 template <class SrcL, class SrcR>
@@ -2864,15 +2965,13 @@ BLKV_DEFINE_BF16X2_TERNARY_ALIAS(fmmad, fmadd)
 BLKV_DEFINE_BF16X2_TERNARY_ALIAS(msub, fmsub)
 
 BLKV_BF16_INLINE void blkv_bf16x2_max(BLKV_BF16X2_TYPE &dst,
-                                      const BLKV_BF16X2_TYPE &src_l,
-                                      const BLKV_BF16X2_TYPE &src_r) {
-  blkv_bf16x2_fmax(dst, src_l, src_r);
+                                      const BLKV_BF16X2_TYPE &a,
+                                      const BLKV_BF16X2_TYPE &b) {
+  blkv_bf16x2_fmax(dst, a, b);
 }
-
 BLKV_BF16_INLINE BLKV_BF16X2_TYPE
-blkv_bf16x2_max(const BLKV_BF16X2_TYPE &src_l,
-                const BLKV_BF16X2_TYPE &src_r) {
-  return blkv_bf16x2_fmax(src_l, src_r);
+blkv_bf16x2_max(const BLKV_BF16X2_TYPE &a, const BLKV_BF16X2_TYPE &b) {
+  return blkv_bf16x2_fmax(a, b);
 }
 
 #endif // BLKV_BF16_OPS_HPP
@@ -4519,8 +4618,11 @@ void TSTORE(typename TileType::DType *block_base, const TileType &src,
 // TSTORE: Shared Tile -> GM (PTO ISA 0.58.3 TLSU Function 1 Shared form).
 // Exactly one source B.IOS (PE_MASK=1111), no B.IOT, at most one B.IOR
 // (GM base + logical row stride). Symmetric to Shared TLOAD.
-template <is_global_data_v gm_shape, is_shared_tile_v SharedTileT>
+template <is_global_data_v gm_shape, is_shared_tile_v SharedTileT,
+          int PEMask = 15>
 PTO_SHARED_INLINE void TSTORE(gm_shape &dst, const SharedTileT &src) {
+  static_assert(is_valid_pe_mask(PEMask),
+                "Shared TSTORE requires an encodable PE mask");
   using LocalType = typename SharedTileT::LocalTileType;
   static_assert(std::is_same_v<typename LocalType::DType,
                                typename gm_shape::DType>,
@@ -4538,10 +4640,10 @@ asm volatile(
     "B.DIM zero, %c[VCOL], ->lb0\n"
     "B.DIM zero, %c[VROW], ->lb1\n"
     "B.DIM zero, %c[COL], ->lb2\n"
-    "B.IOS %S[Shared], mask=1111\n"
+    PTO_PE_MASK_ASM("B.IOS %S[Shared], mask=", "\n")
     "B.IOR [%[d0],%[GmStride]], []\n"
     :
-    : [d0] "r"(dst.data()), [Shared] "Sr"(src.handle()),
+    : [d0] "r"(dst.data()), [Shared] "Sr"(src.handle()), [PEMask] "i"(PEMask),
       [SrcType] "i"(type_traits<typename LocalType::DType>::TypeCode),
       [VCOL] "i"(SharedTileT::ValidCol), [VROW] "i"(SharedTileT::ValidRow),
       [COL] "i"(LocalType::Cols),
@@ -4553,10 +4655,10 @@ asm volatile(
     "B.DIM zero, %c[VCOL], ->lb0\n"
     "B.DIM %[VROW], 0, ->lb1\n"
     "B.DIM zero, %c[COL], ->lb2\n"
-    "B.IOS %S[Shared], mask=1111\n"
+    PTO_PE_MASK_ASM("B.IOS %S[Shared], mask=", "\n")
     "B.IOR [%[d0],%[GmStride]], []\n"
     :
-    : [d0] "r"(dst.data()), [Shared] "Sr"(src.handle()),
+    : [d0] "r"(dst.data()), [Shared] "Sr"(src.handle()), [PEMask] "i"(PEMask),
       [SrcType] "i"(type_traits<typename LocalType::DType>::TypeCode),
       [VCOL] "i"(SharedTileT::ValidCol), [VROW] "r"(valid_row),
       [COL] "i"(LocalType::Cols),
@@ -4568,10 +4670,10 @@ asm volatile(
     "B.DIM %[VCOL], 0, ->lb0\n"
     "B.DIM zero, %c[VROW], ->lb1\n"
     "B.DIM zero, %c[COL], ->lb2\n"
-    "B.IOS %S[Shared], mask=1111\n"
+    PTO_PE_MASK_ASM("B.IOS %S[Shared], mask=", "\n")
     "B.IOR [%[d0],%[GmStride]], []\n"
     :
-    : [d0] "r"(dst.data()), [Shared] "Sr"(src.handle()),
+    : [d0] "r"(dst.data()), [Shared] "Sr"(src.handle()), [PEMask] "i"(PEMask),
       [SrcType] "i"(type_traits<typename LocalType::DType>::TypeCode),
       [VCOL] "r"(valid_col), [VROW] "i"(SharedTileT::ValidRow),
       [COL] "i"(LocalType::Cols),
@@ -4583,10 +4685,10 @@ asm volatile(
     "B.DIM %[VCOL], 0, ->lb0\n"
     "B.DIM %[VROW], 0, ->lb1\n"
     "B.DIM zero, %c[COL], ->lb2\n"
-    "B.IOS %S[Shared], mask=1111\n"
+    PTO_PE_MASK_ASM("B.IOS %S[Shared], mask=", "\n")
     "B.IOR [%[d0],%[GmStride]], []\n"
     :
-    : [d0] "r"(dst.data()), [Shared] "Sr"(src.handle()),
+    : [d0] "r"(dst.data()), [Shared] "Sr"(src.handle()), [PEMask] "i"(PEMask),
       [SrcType] "i"(type_traits<typename LocalType::DType>::TypeCode),
       [VCOL] "r"(valid_col), [VROW] "r"(valid_row),
       [COL] "i"(LocalType::Cols),
@@ -4861,6 +4963,39 @@ asm volatile(
       [COL] "i"(LocalType::Cols),
       [GmStride] "r"(dst.GetStrideBytes(3))
     : "memory");  }
+}
+
+template <int PEMask, is_global_data_v GM, is_shared_tile_v Shared>
+PTO_SHARED_INLINE void TSTORE(GM &dst, const Shared &src) {
+  if constexpr (PEMask != 0)
+    TSTORE<GM, Shared, PEMask>(dst, src);
+}
+
+template <int PEMask = 15, is_global_data_v GM, typename Parent,
+          std::size_t LengthUnits, unsigned OffsetUnits, bool RuntimeBase>
+PTO_SHARED_INLINE void TSTORE(
+    GM &dst,
+    const range::SharedNDSubview<Parent, LengthUnits, OffsetUnits, RuntimeBase>
+        &src) {
+  using View = range::SharedNDSubview<Parent, LengthUnits, OffsetUnits, RuntimeBase>;
+  static_assert(is_valid_pe_mask(PEMask),
+                "Shared TSTORE requires an encodable PE mask");
+  static_assert(std::is_same_v<typename Parent::DType, typename GM::DType>,
+                "Shared TSTORE requires matching GM and Shared dtypes");
+  if constexpr (PEMask != 0) {
+    asm volatile(
+        "BSTART.TLSU TSTORE, %D[DataType]\n"
+        PTO_PE_MASK_ASM("B.IOS %S[Shared], mask=", "\n")
+        "B.SUBVIEW 0, %[Base], %c[Offset], %c[Size]\n"
+        "B.IOR [%[GMBase],%[Stride]], []\n"
+        :
+        : [Shared] "Sr"(src.parent().handle()), [PEMask] "i"(PEMask),
+          [DataType] "i"(type_traits<typename Parent::DType>::TypeCode),
+          [Base] "r"(src.GetRangeBase()), [Offset] "i"(OffsetUnits),
+          [Size] "i"(View::SubviewSizeCode), [GMBase] "r"(dst.data()),
+          [Stride] "r"(dst.GetStrideBytes(3))
+        : "memory");
+  }
 }
 
 // TPREFETCH: request GM lines into cache without a Tile destination (PTO
@@ -6008,40 +6143,60 @@ PTO_SHARED_INLINE void TMOV_CUBE_TO_SHARED_ND(SharedND &dst,
       : "memory");
 }
 
-template <int PEMask = 15, typename Parent, unsigned ParentSizeCode,
-          bool INIT, bool LAST, unsigned OffsetUnits, unsigned RegSrc,
-          unsigned WriterSizeCode, is_local_tile_v Cube>
+namespace pto::detail {
+
+template <int PEMask, typename Parent, unsigned ParentSizeCode, bool INIT,
+          bool LAST, unsigned OffsetUnits, unsigned RegSrc,
+          unsigned WriterSizeCode, is_local_tile_v Local>
   requires(is_shared_tile_v<Parent>)
-PTO_SHARED_INLINE void TMOV_CUBE_TO_SHARED_ND(
+PTO_SHARED_INLINE void tmov_assemble_shared_nd(
     range::Assemble<Parent, ParentSizeCode, INIT, LAST, OffsetUnits, RegSrc,
                     WriterSizeCode> &dst,
-    const Cube &src) {
+    const Local &src) {
   using ND = typename Parent::LocalTileType;
+  constexpr bool Convert = Local::BFractal == BLayout::CubeM16 ||
+                           Local::BFractal == BLayout::CubeM32;
+  constexpr auto WriterBytes = range::subview_bytes_for_size_code(WriterSizeCode);
   static_assert(is_valid_pe_mask(PEMask) && PEMask != 0,
-                "cooperative CUBE-to-Shared-ND TMOV requires a nonzero PE mask");
-  static_assert(Cube::BFractal == BLayout::CubeM16 ||
-                    Cube::BFractal == BLayout::CubeM32,
-                "CUBE-to-Shared-ND TMOV requires CUBE_M16 or CUBE_M32");
+                "cooperative TMOV requires a nonzero PE mask");
+  static_assert(Convert || (Local::isRowMajor && !Local::isBoxedLayout &&
+                             !Local::IsCubeLayout),
+                "cooperative TMOV requires Local RowMajor, CUBE_M16 or CUBE_M32");
   static_assert(ND::isRowMajor && !ND::isBoxedLayout && !ND::IsCubeLayout,
-                "CUBE-to-Shared-ND TMOV destination must be RowMajor Shared ND");
-  static_assert(std::is_same_v<typename ND::DType, typename Cube::DType>,
-                "CUBE-to-Shared-ND TMOV preserves the backing dtype");
-  static_assert(WriterSizeCode == Cube::TilesizeCode,
-                "B.ASSEMBLE WriterSizeCode must equal the CUBE writer capacity");
-  static_assert(ND::Cols == Cube::PhysicalCols,
-                "Shared ND columns must match the CUBE exact-capacity physical columns");
+                "cooperative TMOV destination must be RowMajor Shared ND");
+  static_assert(std::is_same_v<typename ND::DType, typename Local::DType>,
+                "cooperative TMOV preserves the backing dtype");
+  static_assert(WriterBytes != 0 &&
+                    (Convert ? WriterSizeCode == Local::TilesizeCode
+                             : Local::LogicalTileBytes == ND::LogicalTileBytes),
+                "cooperative TMOV requires matching CUBE writer or ND parent capacity");
+  static_assert(ND::Cols == Local::PhysicalCols,
+                "Shared ND columns must match the source physical columns");
   static_assert(ND::Rows * ND::Cols * tile_element_bits_v<typename ND::DType> ==
                     ND::LogicalTileBytes * 8,
                 "Shared ND parent geometry must exactly cover its capacity");
   static_assert(OffsetUnits * range::RangeAddressUnitBytes +
-                        Cube::LogicalTileBytes <=
-                    ND::LogicalTileBytes,
-                "CUBE writer range must fit the Shared ND parent capacity");
-  static_assert(type_traits<typename Cube::DType>::TypeCode != __type_rcpe6m2,
+                        WriterBytes <= ND::LogicalTileBytes,
+                "TMOV writer range must fit the Shared ND parent capacity");
+  static_assert(!Convert ||
+                    type_traits<typename Local::DType>::TypeCode != __type_rcpe6m2,
                 "CUBE-to-Shared-ND TMOV does not support RCPE6M2 backing");
   const uintptr_t range_base = static_cast<uintptr_t>(dst.GetRangeBase());
   const size_t valid_rows = static_cast<size_t>(src.GetValidRow());
   const size_t valid_columns = static_cast<size_t>(src.GetValidCol());
+  if constexpr (!Convert) {
+    constexpr size_t RowBits = ND::PhysicalCols * tile_element_bits_v<typename ND::DType>;
+    static_assert(ND::ValidRow > 0 && ND::ValidCol > 0,
+                  "RowMajor cooperative TMOV requires a static Shared valid shape");
+    static_assert(WriterBytes * 8 % RowBits == 0 &&
+                      OffsetUnits * range::RangeAddressUnitBytes * 8 % RowBits == 0,
+                  "RowMajor cooperative TMOV requires whole-row writer ranges");
+    if (valid_rows > WriterBytes * 8 / RowBits ||
+        range_base > (ND::LogicalTileBytes - WriterBytes) /
+                         range::RangeAddressUnitBytes - OffsetUnits ||
+        (range_base + OffsetUnits) * range::RangeAddressUnitBytes * 8 % RowBits != 0)
+      __builtin_trap();
+  }
   const uintptr_t destination_offset =
       ((range_base + static_cast<uintptr_t>(OffsetUnits)) *
        range::RangeAddressUnitBytes * 8) /
@@ -6064,13 +6219,13 @@ PTO_SHARED_INLINE void TMOV_CUBE_TO_SHARED_ND(
     asm volatile(
         "BSTART.TMOV DTYPE_NONE\n"
         ".if %c[Layout] == 24\nB.DATR M322ND, DTYPE_NONE, Zero\n"
-        ".else\nB.DATR M162ND, DTYPE_NONE, Zero\n.endif\n"
+        ".elseif %c[Layout] != 0\nB.DATR M162ND, DTYPE_NONE, Zero\n.endif\n"
         PTO_PE_MASK_ASM("B.IOS mask=", ", ->%S[Shared]<%Z[ParentSize]>\n")
         "B.ASSEMBLE %c[Init], %c[Last], %[RangeBase], %c[Offset], %c[WriterSize]\n"
         PTO_PE_MASK_ASM("B.IOT %[Src], mask=", ", last\n")
         : [Shared] "=Sr"(dst.handle_ref())
         : [Src] "Tr"(src.data()), [PEMask] "i"(PEMask),
-          [Layout] "i"(Cube::CubeStoreLayout),
+          [Layout] "i"(Convert ? Local::CubeStoreLayout : 0),
           [ParentSize] "i"(Parent::TilesizeCode), [Init] "i"(1),
           [Last] "i"(static_cast<int>(LAST)), [RangeBase] "r"(range_base),
           [Offset] "i"(OffsetUnits), [WriterSize] "i"(WriterSizeCode)
@@ -6079,20 +6234,37 @@ PTO_SHARED_INLINE void TMOV_CUBE_TO_SHARED_ND(
     asm volatile(
         "BSTART.TMOV DTYPE_NONE\n"
         ".if %c[Layout] == 24\nB.DATR M322ND, DTYPE_NONE, Zero\n"
-        ".else\nB.DATR M162ND, DTYPE_NONE, Zero\n.endif\n"
+        ".elseif %c[Layout] != 0\nB.DATR M162ND, DTYPE_NONE, Zero\n.endif\n"
         PTO_PE_MASK_ASM("B.IOS %S[Shared], mask=", "\n")
         "B.ASSEMBLE %c[Init], %c[Last], %[RangeBase], %c[Offset], %c[WriterSize]\n"
         PTO_PE_MASK_ASM("B.IOT %[Src], mask=", ", last\n")
         :
         : [Shared] "Sr"(dst.handle()), [Src] "Tr"(src.data()),
-          [PEMask] "i"(PEMask), [Layout] "i"(Cube::CubeStoreLayout),
+          [PEMask] "i"(PEMask), [Layout] "i"(Convert ? Local::CubeStoreLayout : 0),
           [Init] "i"(0),
           [Last] "i"(static_cast<int>(LAST)), [RangeBase] "r"(range_base),
           [Offset] "i"(OffsetUnits), [WriterSize] "i"(WriterSizeCode)
         : "memory");
   }
-  dst.UpdateAssembledValidShape(static_cast<int>(placed_valid_rows),
-                                static_cast<int>(placed_valid_columns));
+  if constexpr (Convert)
+    dst.UpdateAssembledValidShape(static_cast<int>(placed_valid_rows),
+                                  static_cast<int>(placed_valid_columns));
+}
+
+} // namespace pto::detail
+
+template <int PEMask = 15, typename Parent, unsigned ParentSizeCode, bool INIT,
+          bool LAST, unsigned OffsetUnits, unsigned RegSrc,
+          unsigned WriterSizeCode, is_local_tile_v Cube>
+  requires(is_shared_tile_v<Parent>)
+PTO_SHARED_INLINE void TMOV_CUBE_TO_SHARED_ND(
+    range::Assemble<Parent, ParentSizeCode, INIT, LAST, OffsetUnits, RegSrc,
+                    WriterSizeCode> &dst,
+    const Cube &src) {
+  static_assert(Cube::BFractal == BLayout::CubeM16 ||
+                    Cube::BFractal == BLayout::CubeM32,
+                "CUBE-to-Shared-ND TMOV requires CUBE_M16 or CUBE_M32");
+  pto::detail::tmov_assemble_shared_nd<PEMask>(dst, src);
 }
 
 // PTO #423 reverse of TMOV_CUBE_TO_SHARED_ND. BSTART and DATR both use
@@ -6100,9 +6272,9 @@ PTO_SHARED_INLINE void TMOV_CUBE_TO_SHARED_ND(
 namespace pto::detail {
 
 template <int PEMask>
-PTO_SHARED_INLINE bool shared_nd_to_cube_participates() {
+PTO_SHARED_INLINE bool shared_tmov_participates() {
   static_assert(is_valid_pe_mask(PEMask),
-                "Shared-ND-to-CUBE TMOV requires an encodable PE mask");
+                "Shared TMOV requires an encodable PE mask");
   if constexpr (PEMask == 0) return false;
   if constexpr (PEMask == 15) return true;
   return (PEMask & (8u >> __builtin_linx_get_thread_idx())) != 0;
@@ -6145,7 +6317,7 @@ PTO_SHARED_INLINE void TMOV_SHARED_ND_TO_CUBE(Cube &dst,
       Cube, SharedND, false, SharedND::LogicalTileBytes>;
   static_assert(sizeof(Contract) > 0);
   if constexpr (PEMask != 0) {
-    if (!pto::detail::shared_nd_to_cube_participates<PEMask>()) return;
+    if (!pto::detail::shared_tmov_participates<PEMask>()) return;
     const auto shape = pto::detail::shared_nd_to_cube_shape<Cube, Contract>(
         0, src.GetValidRow(), src.GetValidCol());
     asm volatile(
@@ -6173,7 +6345,7 @@ PTO_SHARED_INLINE void TMOV_SHARED_ND_TO_CUBE(
       Cube, Parent, true, View::CapacityBytes, OffsetUnits, RuntimeBase>;
   static_assert(sizeof(Contract) > 0);
   if constexpr (PEMask != 0) {
-    if (!pto::detail::shared_nd_to_cube_participates<PEMask>()) return;
+    if (!pto::detail::shared_tmov_participates<PEMask>()) return;
     const auto shape = pto::detail::shared_nd_to_cube_shape<Cube, Contract>(
         src.GetRangeBase(), src.parent().GetValidRow(), src.parent().GetValidCol());
     // Keep a constant source base as zero, and let the compiler allocate a
@@ -6249,6 +6421,105 @@ PTO_SHARED_INLINE void TMOV_S2L_EXTRACT(
         [TileSize] "i"(
             tile_type_traits<typename tile_shape_dst::TileDType>::TilesizeCode)
       : "memory");
+}
+
+template <int PEMask, is_tile_data_v SharedLocal, is_local_tile_v Local>
+  requires(!is_range_v<Local> && SharedLocal::isRowMajor &&
+           !SharedLocal::isBoxedLayout)
+PTO_SHARED_INLINE void TMOV(SharedTile<SharedLocal> &dst, const Local &src) {
+  static_assert(PEMask == 1 || PEMask == 2 || PEMask == 4 || PEMask == 8,
+                "TMOV to a whole Shared Tile requires one PE");
+  if constexpr (Local::IsCubeLayout) {
+    TMOV_CUBE_TO_SHARED_ND<PEMask>(dst, src);
+  } else {
+    static_assert(std::is_same_v<Local, SharedLocal>,
+                  "RowMajor TMOV publication requires a matching Tile type");
+    TMOV_L2S_PUBLISH<PEMask>(dst, src);
+  }
+}
+
+template <int PEMask = 15, typename Parent, unsigned ParentSizeCode, bool Init,
+          bool Last, unsigned OffsetUnits, unsigned RegSrc,
+          unsigned WriterSizeCode, is_local_tile_v Local>
+  requires(is_shared_tile_v<Parent> && !is_range_v<Local>)
+PTO_SHARED_INLINE void TMOV(
+    range::Assemble<Parent, ParentSizeCode, Init, Last, OffsetUnits, RegSrc,
+                    WriterSizeCode> &dst,
+    const Local &src) {
+  pto::detail::tmov_assemble_shared_nd<PEMask>(dst, src);
+}
+
+namespace pto::detail {
+
+template <int PEMask, unsigned OffsetUnits = 0, unsigned SubviewSize = 0,
+          is_local_tile_v Local, is_shared_tile_v Shared>
+PTO_SHARED_INLINE void tmov_read_shared_nd(Local &dst, const Shared &src,
+                                          uintptr_t base_units = 0) {
+  static_assert(Local::isRowMajor && !Local::isBoxedLayout &&
+                    Shared::isRowMajor && !Shared::isBoxedLayout,
+                "TMOV without conversion requires unboxed RowMajor Tiles");
+  static_assert(std::is_same_v<typename Local::DType, typename Shared::DType>,
+                "RowMajor TMOV requires matching backing dtypes");
+  static_assert(Local::IsValidActiveSize && Local::TilesizeCode <= 10,
+                "TMOV Local destination requires SizeCode 1..10");
+  static_assert(SubviewSize != 0 ? Local::TilesizeCode == SubviewSize
+                                : (Local::LogicalTileBytes == Shared::LogicalTileBytes &&
+                                   Local::Cols == Shared::Cols),
+                "TMOV Local geometry must match the Shared source");
+  if constexpr (PEMask == 0) return;
+  if (!shared_tmov_participates<PEMask>()) return;
+  const int valid_rows = SubviewSize == 0 ? src.GetValidRow() : dst.GetValidRow();
+  const int valid_cols = SubviewSize == 0 ? src.GetValidCol() : dst.GetValidCol();
+  if constexpr (Local::ValidRow != DYNAMIC)
+    if (valid_rows != Local::ValidRow) __builtin_trap();
+  if constexpr (Local::ValidCol != DYNAMIC)
+    if (valid_cols != Local::ValidCol) __builtin_trap();
+  asm volatile(
+      "BSTART.TLSU TMOV, %D[DataType]\n"
+      "B.DIM %[Rows], 0, ->lb1\n"
+      "B.DIM %[Cols], 0, ->lb0\n"
+      "B.DIM zero, %c[PhysicalCols], ->lb2\n"
+      PTO_PE_MASK_ASM("B.IOS %S[Shared], mask=", "\n")
+      ".if %c[SubviewSize] != 0\n"
+      "B.SUBVIEW 0, %[Base], %c[Offset], %c[SubviewSize]\n"
+      ".endif\n"
+      PTO_PE_MASK_ASM("B.IOT mask=", ", last, ->%[Dst]<%Z[Size]>\n")
+      : [Dst] "=Tr"(dst.data())
+      : [Shared] "Sr"(src.handle()), [PEMask] "i"(PEMask),
+        [DataType] "i"(type_traits<typename Local::DType>::TypeCode),
+        [Rows] "r"(valid_rows), [Cols] "r"(valid_cols),
+        [PhysicalCols] "i"(Local::Cols), [Size] "i"(Local::TilesizeCode),
+        [Base] "r"(base_units), [Offset] "i"(OffsetUnits),
+        [SubviewSize] "i"(SubviewSize)
+      : "memory");
+  if constexpr (Local::ValidRow == DYNAMIC) dst.RowMaskInternal = valid_rows;
+  if constexpr (Local::ValidCol == DYNAMIC) dst.ColMaskInternal = valid_cols;
+}
+
+} // namespace pto::detail
+
+template <int PEMask = 15, is_local_tile_v Local, is_shared_tile_v SharedND>
+  requires(!is_range_v<Local>)
+PTO_SHARED_INLINE void TMOV(Local &dst, const SharedND &src) {
+  if constexpr (Local::IsCubeLayout)
+    TMOV_SHARED_ND_TO_CUBE<PEMask>(dst, src);
+  else
+    pto::detail::tmov_read_shared_nd<PEMask>(dst, src);
+}
+
+template <int PEMask = 15, is_local_tile_v Local, typename Parent,
+          std::size_t LengthUnits, unsigned OffsetUnits, bool RuntimeBase>
+  requires(!is_range_v<Local>)
+PTO_SHARED_INLINE void TMOV(
+    Local &dst,
+    const range::SharedNDSubview<Parent, LengthUnits, OffsetUnits, RuntimeBase>
+        &src) {
+  using View = range::SharedNDSubview<Parent, LengthUnits, OffsetUnits, RuntimeBase>;
+  if constexpr (Local::IsCubeLayout)
+    TMOV_SHARED_ND_TO_CUBE<PEMask>(dst, src);
+  else
+    pto::detail::tmov_read_shared_nd<PEMask, OffsetUnits, View::SubviewSizeCode>(
+        dst, src.parent(), src.GetRangeBase());
 }
 
 // ACCCVT was removed from PTO-ISA v0.58. Post-processed matrix operations
@@ -10214,8 +10485,9 @@ PTO_SHARED_INLINE void TMATMUL(tile_shape_c &c, tile_shape_a &a,
   // (group_M == pe_m, e.g. 16/32-row groups). For a multi-shard group
   // use the explicit groupM overload below - a Local A shard cannot
   // supply the core-total row count.
-  pto_matmul_detail::MatmulShape __shape =
-      pto_matmul_detail::resolve_matmul_shape_runtime<Attr>(c, a, b);
+  constexpr auto __shape =
+      pto_matmul_detail::resolve_matmul_shape<Attr, tile_shape_c,
+                                            tile_shape_a, tile_shape_b>();
   size_t M = __shape.M;
   size_t N = __shape.N;
   size_t K = __shape.K;
@@ -10239,8 +10511,9 @@ PTO_SHARED_INLINE void TMATMUL(tile_shape_c &c, tile_shape_a &a,
                 "TMATMUL supports only parameter-free FPATR options "
                 "(keep_acc/f16/bf16/relu); quant, PReLU, RowMax and GroupMax "
                 "require the overload taking fixp::Options");
-  pto_matmul_detail::MatmulShape __shape =
-      pto_matmul_detail::resolve_matmul_shape_runtime<Attr>(c, a, b);
+  constexpr auto __shape =
+      pto_matmul_detail::resolve_matmul_shape<Attr, tile_shape_c,
+                                            tile_shape_a, tile_shape_b>();
   size_t N = __shape.N;
   size_t K = __shape.K;
   // Runtime guard mirroring the ASL dispatch (group_M in 1..128; each PE
@@ -10268,8 +10541,9 @@ PTO_SHARED_INLINE void TMATMUL_ACC(tile_shape_d &d, tile_shape_c &c, tile_shape_
                 "require the overload taking fixp::Options");
   static_assert(!Attr.CScaleEn,
                 "CScale requires the ACC overload with a CScale tile");
-  pto_matmul_detail::MatmulShape __shape =
-      pto_matmul_detail::resolve_matmul_shape_runtime<Attr>(d, a, b);
+  constexpr auto __shape =
+      pto_matmul_detail::resolve_matmul_shape<Attr, tile_shape_d,
+                                            tile_shape_a, tile_shape_b>();
   size_t M = __shape.M;
   size_t N = __shape.N;
   size_t K = __shape.K;
@@ -10296,8 +10570,9 @@ PTO_SHARED_INLINE void TMATMUL_ACC(tile_shape_d &d, tile_shape_c &c, tile_shape_
                 "require the overload taking fixp::Options");
   static_assert(!Attr.CScaleEn,
                 "CScale requires the ACC overload with a CScale tile");
-  pto_matmul_detail::MatmulShape __shape =
-      pto_matmul_detail::resolve_matmul_shape_runtime<Attr>(d, a, b);
+  constexpr auto __shape =
+      pto_matmul_detail::resolve_matmul_shape<Attr, tile_shape_d,
+                                            tile_shape_a, tile_shape_b>();
   size_t N = __shape.N;
   size_t K = __shape.K;
   pto_matmul_groupm_detail::validate_groupm_runtime("TMATMUL_ACC", groupM);
@@ -10370,8 +10645,9 @@ PTO_SHARED_INLINE void TMATMUL_ACC(tile_shape_d &d, tile_shape_c &c, tile_shape_
                                     fixp::NoOperand>,
                 "GroupMaxEn requires a GroupMaxOut Tile");
 
-  pto_matmul_detail::MatmulShape __shape =
-      pto_matmul_detail::resolve_matmul_shape_runtime<Attr>(d, a, b);
+  constexpr auto __shape =
+      pto_matmul_detail::resolve_matmul_shape<Attr, tile_shape_d,
+                                            tile_shape_a, tile_shape_b>();
   size_t M = __shape.M;
   size_t N = __shape.N;
   size_t K = __shape.K;
@@ -10476,8 +10752,9 @@ PTO_SHARED_INLINE void TMATMUL_ACC(tile_shape_d &d, tile_shape_c &c, tile_shape_
                                     fixp::NoOperand>,
                 "GroupMaxEn requires a GroupMaxOut Tile");
 
-  pto_matmul_detail::MatmulShape __shape =
-      pto_matmul_detail::resolve_matmul_shape_runtime<Attr>(d, a, b);
+  constexpr auto __shape =
+      pto_matmul_detail::resolve_matmul_shape<Attr, tile_shape_d,
+                                            tile_shape_a, tile_shape_b>();
   size_t M = __shape.M;
   size_t N = __shape.N;
   size_t K = __shape.K;
@@ -10602,8 +10879,9 @@ PTO_SHARED_INLINE void TMATMUL(tile_shape_d &d, tile_shape_a &a,
                 "TMATMUL destination valid Row must match the per-PE M block "
                 "(group_M block for cooperative, effective M otherwise)");
 
-  pto_matmul_detail::MatmulShape __shape =
-      pto_matmul_detail::resolve_matmul_shape_runtime<Attr>(d, a, b);
+  constexpr auto __shape =
+      pto_matmul_detail::resolve_matmul_shape<Attr, tile_shape_d,
+                                            tile_shape_a, tile_shape_b>();
   size_t N = __shape.N;
   size_t K = __shape.K;
 
@@ -10662,7 +10940,7 @@ TMATMUL(tile_shape_d &d, tile_shape_a &a,
   static_assert(tile_role_v<tile_shape_b> == Location::Right,
                 "TMATMUL input B must be a Right tile");
   // Physical and valid M/N/K contracts, including cooperative Shared inputs,
-  // are centralized in resolve_matmul_shape_runtime below.
+  // are centralized in resolve_matmul_shape below.
   static_assert(tile_type_traits<typename tile_shape_d::TileDType>::IsValidActiveSize,
                 "TMATMUL output logical Tile size must be 128 B..256 KiB (SizeCode=1..12)");
 
@@ -10815,8 +11093,9 @@ TMATMUL(tile_shape_d &d, tile_shape_a &a,
         "TMATMUL GroupMaxOut physical Tile must occupy 128 B..256 KiB (SizeCode=1..12)");
   }
 
-  pto_matmul_detail::MatmulShape __shape =
-      pto_matmul_detail::resolve_matmul_shape_runtime<Attr>(d, a, b);
+  constexpr auto __shape =
+      pto_matmul_detail::resolve_matmul_shape<Attr, tile_shape_d,
+                                            tile_shape_a, tile_shape_b>();
   size_t M = __shape.M;
   size_t N = __shape.N;
   size_t K = __shape.K;
@@ -10863,8 +11142,9 @@ PTO_SHARED_INLINE void TMATMUL_BIAS(tile_shape_c &c, tile_shape_a &a, tile_shape
                 "TMATMUL_BIAS supports only parameter-free FPATR options "
                 "(keep_acc/f16/bf16/relu); quant, PReLU, RowMax and GroupMax "
                 "require the overload taking fixp::Options");
-  pto_matmul_detail::MatmulShape __shape =
-      pto_matmul_detail::resolve_matmul_shape_runtime<Attr>(c, a, b);
+  constexpr auto __shape =
+      pto_matmul_detail::resolve_matmul_shape<Attr, tile_shape_c,
+                                            tile_shape_a, tile_shape_b>();
   size_t M = __shape.M;
   size_t N = __shape.N;
   size_t K = __shape.K;
@@ -10886,8 +11166,9 @@ PTO_SHARED_INLINE void TMATMUL_BIAS(tile_shape_c &c, tile_shape_a &a, tile_shape
                 "TMATMUL_BIAS supports only parameter-free FPATR options "
                 "(keep_acc/f16/bf16/relu); quant, PReLU, RowMax and GroupMax "
                 "require the overload taking fixp::Options");
-  pto_matmul_detail::MatmulShape __shape =
-      pto_matmul_detail::resolve_matmul_shape_runtime<Attr>(c, a, b);
+  constexpr auto __shape =
+      pto_matmul_detail::resolve_matmul_shape<Attr, tile_shape_c,
+                                            tile_shape_a, tile_shape_b>();
   size_t N = __shape.N;
   size_t K = __shape.K;
   pto_matmul_groupm_detail::validate_groupm_runtime("TMATMUL_BIAS", groupM);
@@ -10926,8 +11207,9 @@ PTO_SHARED_INLINE void TMATMUL_BIAS(tile_shape_c &c, tile_shape_a &a, tile_shape
   static_assert(HasGroupOut == !std::is_same_v<typename Options::GroupMaxOut, fixp::NoOperand>,
                 "GroupMaxEn requires a GroupMaxOut Tile");
 
-  pto_matmul_detail::MatmulShape __shape =
-      pto_matmul_detail::resolve_matmul_shape_runtime<Attr>(c, a, b);
+  constexpr auto __shape =
+      pto_matmul_detail::resolve_matmul_shape<Attr, tile_shape_c,
+                                            tile_shape_a, tile_shape_b>();
   size_t M = __shape.M;
   size_t N = __shape.N;
   size_t K = __shape.K;
@@ -10994,8 +11276,9 @@ PTO_SHARED_INLINE void TMATMUL_BIAS(tile_shape_c &c, tile_shape_a &a, tile_shape
   static_assert(HasGroupOut == !std::is_same_v<typename Options::GroupMaxOut, fixp::NoOperand>,
                 "GroupMaxEn requires a GroupMaxOut Tile");
 
-  pto_matmul_detail::MatmulShape __shape =
-      pto_matmul_detail::resolve_matmul_shape_runtime<Attr>(c, a, b);
+  constexpr auto __shape =
+      pto_matmul_detail::resolve_matmul_shape<Attr, tile_shape_c,
+                                            tile_shape_a, tile_shape_b>();
   size_t M = __shape.M;
   size_t N = __shape.N;
   size_t K = __shape.K;
@@ -11036,8 +11319,9 @@ PTO_SHARED_INLINE void TMATMUL_MX(tile_shape_c &c, tile_shape_a &a, tile_shape_a
                 "TMATMUL_MX supports only parameter-free FPATR options "
                 "(keep_acc/f16/bf16/relu); quant, PReLU, RowMax and GroupMax "
                 "require the overload taking fixp::Options");
-  pto_matmul_detail::MatmulShape __shape =
-      pto_matmul_detail::resolve_matmul_shape_runtime<Attr>(c, a, b);
+  constexpr auto __shape =
+      pto_matmul_detail::resolve_matmul_shape<Attr, tile_shape_c,
+                                            tile_shape_a, tile_shape_b>();
   size_t M = __shape.M;
   size_t N = __shape.N;
   size_t K = __shape.K;
@@ -11058,8 +11342,9 @@ PTO_SHARED_INLINE void TMATMUL_MX(tile_shape_c &c, tile_shape_a &a, tile_shape_a
                 "TMATMUL_MX supports only parameter-free FPATR options "
                 "(keep_acc/f16/bf16/relu); quant, PReLU, RowMax and GroupMax "
                 "require the overload taking fixp::Options");
-  pto_matmul_detail::MatmulShape __shape =
-      pto_matmul_detail::resolve_matmul_shape_runtime<Attr>(c, a, b);
+  constexpr auto __shape =
+      pto_matmul_detail::resolve_matmul_shape<Attr, tile_shape_c,
+                                            tile_shape_a, tile_shape_b>();
   size_t N = __shape.N;
   size_t K = __shape.K;
   pto_matmul_groupm_detail::validate_groupm_runtime("TMATMUL_MX", groupM);
@@ -11100,8 +11385,9 @@ PTO_SHARED_INLINE void TMATMUL_MX(tile_shape_c &c, tile_shape_a &a, tile_shape_a
   static_assert(HasGroupOut == !std::is_same_v<typename Options::GroupMaxOut, fixp::NoOperand>,
                 "GroupMaxEn requires a GroupMaxOut Tile");
 
-  pto_matmul_detail::MatmulShape __shape =
-      pto_matmul_detail::resolve_matmul_shape_runtime<Attr>(c, a, b);
+  constexpr auto __shape =
+      pto_matmul_detail::resolve_matmul_shape<Attr, tile_shape_c,
+                                            tile_shape_a, tile_shape_b>();
   size_t M = __shape.M;
   size_t N = __shape.N;
   size_t K = __shape.K;
@@ -11170,8 +11456,9 @@ PTO_SHARED_INLINE void TMATMUL_MX(tile_shape_c &c, tile_shape_a &a, tile_shape_a
   static_assert(HasGroupOut == !std::is_same_v<typename Options::GroupMaxOut, fixp::NoOperand>,
                 "GroupMaxEn requires a GroupMaxOut Tile");
 
-  pto_matmul_detail::MatmulShape __shape =
-      pto_matmul_detail::resolve_matmul_shape_runtime<Attr>(c, a, b);
+  constexpr auto __shape =
+      pto_matmul_detail::resolve_matmul_shape<Attr, tile_shape_c,
+                                            tile_shape_a, tile_shape_b>();
   size_t M = __shape.M;
   size_t N = __shape.N;
   size_t K = __shape.K;
@@ -11215,8 +11502,9 @@ PTO_SHARED_INLINE void TMATMUL_MX_ACC(tile_shape_d &d, tile_shape_c &c, tile_sha
                 "require the overload taking fixp::Options");
   static_assert(!Attr.CScaleEn,
                 "CScale requires the MX_ACC overload with a CScale tile");
-  pto_matmul_detail::MatmulShape __shape =
-      pto_matmul_detail::resolve_matmul_shape_runtime<Attr>(d, a, b);
+  constexpr auto __shape =
+      pto_matmul_detail::resolve_matmul_shape<Attr, tile_shape_d,
+                                            tile_shape_a, tile_shape_b>();
   size_t M = __shape.M;
   size_t N = __shape.N;
   size_t K = __shape.K;
@@ -11244,8 +11532,9 @@ PTO_SHARED_INLINE void TMATMUL_MX_ACC(tile_shape_d &d, tile_shape_c &c, tile_sha
                 "require the overload taking fixp::Options");
   static_assert(!Attr.CScaleEn,
                 "CScale requires the MX_ACC overload with a CScale tile");
-  pto_matmul_detail::MatmulShape __shape =
-      pto_matmul_detail::resolve_matmul_shape_runtime<Attr>(d, a, b);
+  constexpr auto __shape =
+      pto_matmul_detail::resolve_matmul_shape<Attr, tile_shape_d,
+                                            tile_shape_a, tile_shape_b>();
   size_t N = __shape.N;
   size_t K = __shape.K;
   pto_matmul_groupm_detail::validate_groupm_runtime("TMATMUL_MX_ACC", groupM);
@@ -11287,8 +11576,9 @@ PTO_SHARED_INLINE void TMATMUL_MX_ACC(tile_shape_d &d, tile_shape_c &c, tile_sha
   static_assert(HasGroupOut == !std::is_same_v<typename Options::GroupMaxOut, fixp::NoOperand>,
                 "GroupMaxEn requires a GroupMaxOut Tile");
 
-  pto_matmul_detail::MatmulShape __shape =
-      pto_matmul_detail::resolve_matmul_shape_runtime<Attr>(d, a, b);
+  constexpr auto __shape =
+      pto_matmul_detail::resolve_matmul_shape<Attr, tile_shape_d,
+                                            tile_shape_a, tile_shape_b>();
   size_t M = __shape.M;
   size_t N = __shape.N;
   size_t K = __shape.K;
@@ -11362,8 +11652,9 @@ PTO_SHARED_INLINE void TMATMUL_MX_ACC(tile_shape_d &d, tile_shape_c &c, tile_sha
   static_assert(HasGroupOut == !std::is_same_v<typename Options::GroupMaxOut, fixp::NoOperand>,
                 "GroupMaxEn requires a GroupMaxOut Tile");
 
-  pto_matmul_detail::MatmulShape __shape =
-      pto_matmul_detail::resolve_matmul_shape_runtime<Attr>(d, a, b);
+  constexpr auto __shape =
+      pto_matmul_detail::resolve_matmul_shape<Attr, tile_shape_d,
+                                            tile_shape_a, tile_shape_b>();
   size_t M = __shape.M;
   size_t N = __shape.N;
   size_t K = __shape.K;
@@ -11408,8 +11699,9 @@ PTO_SHARED_INLINE void TMATMUL_MX_BIAS(tile_shape_d &d, tile_shape_a &a,
                 "TMATMUL_MX_BIAS supports only parameter-free FPATR options "
                 "(keep_acc/f16/bf16/relu); quant, PReLU, RowMax and GroupMax "
                 "require the overload taking fixp::Options");
-  pto_matmul_detail::MatmulShape __shape =
-      pto_matmul_detail::resolve_matmul_shape_runtime<Attr>(d, a, b);
+  constexpr auto __shape =
+      pto_matmul_detail::resolve_matmul_shape<Attr, tile_shape_d,
+                                            tile_shape_a, tile_shape_b>();
   size_t M = __shape.M;
   size_t N = __shape.N;
   size_t K = __shape.K;
@@ -11433,8 +11725,9 @@ PTO_SHARED_INLINE void TMATMUL_MX_BIAS(tile_shape_d &d, tile_shape_a &a,
                 "TMATMUL_MX_BIAS supports only parameter-free FPATR options "
                 "(keep_acc/f16/bf16/relu); quant, PReLU, RowMax and GroupMax "
                 "require the overload taking fixp::Options");
-  pto_matmul_detail::MatmulShape __shape =
-      pto_matmul_detail::resolve_matmul_shape_runtime<Attr>(d, a, b);
+  constexpr auto __shape =
+      pto_matmul_detail::resolve_matmul_shape<Attr, tile_shape_d,
+                                            tile_shape_a, tile_shape_b>();
   size_t N = __shape.N;
   size_t K = __shape.K;
   pto_matmul_groupm_detail::validate_groupm_runtime("TMATMUL_MX_BIAS", groupM);
@@ -11477,8 +11770,9 @@ PTO_SHARED_INLINE void TMATMUL_MX_BIAS(tile_shape_d &d, tile_shape_a &a,
   static_assert(HasGroupOut == !std::is_same_v<typename Options::GroupMaxOut, fixp::NoOperand>,
                 "GroupMaxEn requires a GroupMaxOut Tile");
 
-  pto_matmul_detail::MatmulShape __shape =
-      pto_matmul_detail::resolve_matmul_shape_runtime<Attr>(d, a, b);
+  constexpr auto __shape =
+      pto_matmul_detail::resolve_matmul_shape<Attr, tile_shape_d,
+                                            tile_shape_a, tile_shape_b>();
   size_t M = __shape.M;
   size_t N = __shape.N;
   size_t K = __shape.K;
@@ -11549,8 +11843,9 @@ PTO_SHARED_INLINE void TMATMUL_MX_BIAS(tile_shape_d &d, tile_shape_a &a,
   static_assert(HasGroupOut == !std::is_same_v<typename Options::GroupMaxOut, fixp::NoOperand>,
                 "GroupMaxEn requires a GroupMaxOut Tile");
 
-  pto_matmul_detail::MatmulShape __shape =
-      pto_matmul_detail::resolve_matmul_shape_runtime<Attr>(d, a, b);
+  constexpr auto __shape =
+      pto_matmul_detail::resolve_matmul_shape<Attr, tile_shape_d,
+                                            tile_shape_a, tile_shape_b>();
   size_t M = __shape.M;
   size_t N = __shape.N;
   size_t K = __shape.K;
@@ -11589,7 +11884,8 @@ PTO_SHARED_INLINE void TMATMUL_MX(D &d, A &a, B &b,
   constexpr FixpAttr Attr = Options::Attr;
   if constexpr (!is_shared_tile_v<A> && !is_shared_tile_v<B> &&
                 is_basic_fixp_attr(Attr)) {
-    auto shape = pto_matmul_detail::resolve_matmul_shape_runtime<Attr>(d, a, b);
+    constexpr auto shape =
+        pto_matmul_detail::resolve_matmul_shape<Attr, D, A, B>();
     pto_matmul_detail::matmul_mx_no_scale_local<Attr>(
         d, a, b, shape.M, shape.N, shape.K);
   } else {
@@ -11605,7 +11901,8 @@ PTO_SHARED_INLINE void TMATMUL_MX(D &d, A &a, SA &sa, B &b,
   constexpr FixpAttr Attr = Options::Attr;
   if constexpr (!is_shared_tile_v<A> && !is_shared_tile_v<SA> &&
                 !is_shared_tile_v<B> && is_basic_fixp_attr(Attr)) {
-    auto shape = pto_matmul_detail::resolve_matmul_shape_runtime<Attr>(d, a, b);
+    constexpr auto shape =
+        pto_matmul_detail::resolve_matmul_shape<Attr, D, A, B>();
     pto_matmul_detail::matmul_mx_scale_a_local<Attr>(
         d, a, sa, b, shape.M, shape.N, shape.K);
   } else {
@@ -11621,7 +11918,8 @@ PTO_SHARED_INLINE void TMATMUL_MX(D &d, A &a, B &b, SB &sb,
   constexpr FixpAttr Attr = Options::Attr;
   if constexpr (!is_shared_tile_v<A> && !is_shared_tile_v<B> &&
                 !is_shared_tile_v<SB> && is_basic_fixp_attr(Attr)) {
-    auto shape = pto_matmul_detail::resolve_matmul_shape_runtime<Attr>(d, a, b);
+    constexpr auto shape =
+        pto_matmul_detail::resolve_matmul_shape<Attr, D, A, B>();
     pto_matmul_detail::matmul_mx_scale_b_local<Attr>(
         d, a, b, sb, shape.M, shape.N, shape.K);
   } else {
@@ -13694,7 +13992,7 @@ void TMIN(tile_shape &dst, tile_shape &src0, tile_shape &src1,
 // carriers require equal element width and no packed 4-bit types.
 template <CmpMode Mode, is_tile_data_v tile_shape_out,
           is_tile_data_v tile_shape_in0, is_tile_data_v tile_shape_in1 = tile_shape_in0>
-void TCMP(tile_shape_out &dst, tile_shape_in0 &src0, tile_shape_in1 &src1) {
+PTO_SHARED_INLINE void TCMP(tile_shape_out &dst, tile_shape_in0 &src0, tile_shape_in1 &src1) {
   static_assert(is_valid_cmp_mode(Mode), "TCMP requires a valid CmpMode");
   static_assert(tile_shape_in0::Rows == tile_shape_out::Rows &&
                     tile_shape_in0::Cols == tile_shape_out::Cols,
@@ -14181,7 +14479,7 @@ asm volatile(
 
 // Deprecated EQ-default form retained for old callers.
 template <is_tile_data_v tile_shape_out, is_tile_data_v tile_shape_in>
-void TCMP(tile_shape_out &dst, tile_shape_in &src0, tile_shape_in &src1) {
+PTO_SHARED_INLINE void TCMP(tile_shape_out &dst, tile_shape_in &src0, tile_shape_in &src1) {
   TCMP<CmpMode::EQ, tile_shape_out, tile_shape_in, tile_shape_in>(dst, src0, src1);
 }
 
@@ -16295,7 +16593,7 @@ void pto_prefix_unary(tile_shape &dst, View &src) {
       "i"(tile_shape::ValidCol),
       "i"(tile_shape::ValidRow),
       "i"(tile_shape::Cols),
-      "Tr"(src.data()),
+      "Tr"(src.parent().data()),
       "i"(tile_type_traits<typename tile_shape::TileDType>::TilesizeCode),
       "r"(prefix_base_units),
       [Opcode] "i"(Opcode),
@@ -16327,7 +16625,7 @@ void pto_prefix_scalar(tile_shape &dst, View &src,
       "i"(tile_shape::ValidCol),
       "i"(tile_shape::ValidRow),
       "i"(tile_shape::Cols),
-      "Tr"(src.data()),
+      "Tr"(src.parent().data()),
       "i"(tile_type_traits<typename tile_shape::TileDType>::TilesizeCode),
       "r"(prefix_base_units),
       "r"(sv),
@@ -16405,7 +16703,7 @@ void TCVT(tile_shape_out &dst, View &src) {
       : "=Tr"(dst.data())
       : "i"(type_traits<typename View::DType>::TypeCode),
         "i"(type_traits<typename tile_shape_out::DType>::TypeCode),
-        "Tr"(src.data()),
+        "Tr"(src.parent().data()),
         "i"(tile_shape_out::TilesizeCode),
         "i"(View::ValidCol),
         "i"(View::ValidRow),
@@ -16420,7 +16718,7 @@ void TCVT(tile_shape_out &dst, View &src) {
 // canonical B.IOR slot, never as a Tile source (PTO 0.58).
 template <CmpMode Mode, is_tile_data_v tile_shape_out,
           is_tile_data_v tile_shape_in>
-void TCMPS(tile_shape_out &dst, tile_shape_in &src,
+PTO_SHARED_INLINE void TCMPS(tile_shape_out &dst, tile_shape_in &src,
            typename tile_shape_in::DType s) {
   static_assert(is_valid_cmp_mode(Mode), "TCMPS requires a valid CmpMode");
   static_assert(tile_shape_in::Rows == tile_shape_out::Rows &&
@@ -16993,7 +17291,7 @@ uint64_t TCMPS(tile_shape_in &src, typename tile_shape_in::DType s) {
 
 // Deprecated EQ-default form retained for old callers.
 template <is_tile_data_v tile_shape_out, is_tile_data_v tile_shape_in>
-void TCMPS(tile_shape_out &dst, tile_shape_in &src,
+PTO_SHARED_INLINE void TCMPS(tile_shape_out &dst, tile_shape_in &src,
            typename tile_shape_in::DType s) {
   TCMPS<CmpMode::EQ>(dst, src, s);
 }
@@ -17330,7 +17628,7 @@ void TFMA(tile_shape &dst, mul0 &src0, mul1 &src1, View &src2) {
       "i"(tile_shape::Cols),
       "Tr"(src0.data()),
       "Tr"(src1.data()),
-      "Tr"(src2.data()),
+      "Tr"(src2.parent().data()),
       "i"(tile_type_traits<typename tile_shape::TileDType>::TilesizeCode),
       "r"(prefix_base_units),
       [ElemLayout] "i"(local_layout_code_v<tile_shape>)
@@ -17352,7 +17650,7 @@ void TFMA(tile_shape &dst, mul0 &src0, mul1 &src1, View &src2) {
       "i"(tile_shape::Cols),
       "Tr"(src0.data()),
       "Tr"(src1.data()),
-      "Tr"(src2.data()),
+      "Tr"(src2.parent().data()),
       "i"(tile_type_traits<typename tile_shape::TileDType>::TilesizeCode),
       "r"(prefix_base_units),
       [ElemLayout] "i"(local_layout_code_v<tile_shape>)
@@ -17374,7 +17672,7 @@ void TFMA(tile_shape &dst, mul0 &src0, mul1 &src1, View &src2) {
       "i"(tile_shape::Cols),
       "Tr"(src0.data()),
       "Tr"(src1.data()),
-      "Tr"(src2.data()),
+      "Tr"(src2.parent().data()),
       "i"(tile_type_traits<typename tile_shape::TileDType>::TilesizeCode),
       "r"(prefix_base_units),
       [ElemLayout] "i"(local_layout_code_v<tile_shape>)
@@ -17396,7 +17694,7 @@ void TFMA(tile_shape &dst, mul0 &src0, mul1 &src1, View &src2) {
       "i"(tile_shape::Cols),
       "Tr"(src0.data()),
       "Tr"(src1.data()),
-      "Tr"(src2.data()),
+      "Tr"(src2.parent().data()),
       "i"(tile_type_traits<typename tile_shape::TileDType>::TilesizeCode),
       "r"(prefix_base_units),
       [ElemLayout] "i"(local_layout_code_v<tile_shape>)
@@ -17613,7 +17911,8 @@ constexpr uint64_t timg2col_shared_layout_code(LayoutCvtEnum Order) {
 template <LayoutCvtEnum SourceOrder = NORM, is_tile_data_v shp,
           is_global_data_v gm_shape>
   requires(shp::isRowMajor && !shp::isBoxedLayout)
-void TIMG2COL(SharedTile<shp> &dst, gm_shape &src, TIMG2COLParams params) {
+PTO_SHARED_INLINE void TIMG2COL(SharedTile<shp> &dst, gm_shape &src,
+                               TIMG2COLParams params) {
   static_assert(SourceOrder == NORM || SourceOrder == DN2ND,
                 "TIMG2COL Shared output source order must be NORM (NHWC "
                 "indexing) or DN2ND (NCHW indexing)");
@@ -17719,6 +18018,16 @@ PTO_SHARED_INLINE void TIMG2COL_SPART(SharedTile<shp> &dst, gm_shape &src,
         [IsMask1] "i"(PEMask == 1), [IsMask2] "i"(PEMask == 2),
         [IsMask4] "i"(PEMask == 4)
       : "memory");
+}
+
+template <LayoutCvtEnum SourceOrder, unsigned PEMask, is_tile_data_v Local,
+          is_global_data_v GM>
+  requires(Local::isRowMajor && !Local::isBoxedLayout)
+PTO_SHARED_INLINE void TIMG2COL(SharedTile<Local> &dst, GM &src,
+                               TIMG2COLParams params) {
+  static_assert(range::is_timg2col_single_pe_mask(PEMask),
+                "TIMG2COL single-PE output requires one of 1,2,4,8");
+  TIMG2COL_SPART<SourceOrder>(dst, src, params, PEMask);
 }
 
 template <LayoutCvtEnum SourceOrder = NORM, unsigned Slot, int PEMask,
@@ -19338,180 +19647,166 @@ void TCOLEXPAND(tile_shape_out &dst, tile_shape_in &src) {
   );  }
 }
 
-// TCOLARGMAX: col argmax (DavinciOO ext)
-template <is_tile_data_v tile_shape_out, is_tile_data_v tile_shape_in>
-void TCOLARGMAX(tile_shape_out &dst, tile_shape_in &src) {
-  PTO_NO_SUBTILE_VIEW_ASSERT(tile_shape_in);
-  // ASL (SelectedBundleComparisonShapeMatches): B.DIM describes the SOURCE
-  // geometry (ValidCol/ValidRow/Col); LB1 must equal the source valid rows.
-  // The destination is rule-derived: exactly one valid row (1 x N) with the
-  // source column geometry.
-  static_assert(tile_shape_out::ValidRow == DYNAMIC || tile_shape_out::ValidRow == 1,
-                "TCOLARGMAX destination must have exactly one valid row (1 x N)");
-  static_assert(tile_shape_out::ValidCol == DYNAMIC ||
-                    (tile_shape_out::ValidCol == tile_shape_in::ValidCol &&
-                     tile_shape_out::Cols == tile_shape_in::Cols),
-                "TCOLARGMAX destination columns must match the source columns");
-  static_assert(tile_shape_out::BFractal == tile_shape_in::BFractal,
-                "TCOLARGMAX destination layout must match the source "
-                "layout (B.DATR.Layout is shared by both operands)");
-  if constexpr (tile_shape_in::ValidCol > 0 && tile_shape_in::ValidRow > 0) {
-  asm volatile(
-    "BSTART.TEPL 92, %D1\n"
-    PTO_ELEMENTWISE_LAYOUT_ASM
-    "B.DIM zero, %c2, ->lb0\n"
-    "B.DIM zero, %c3, ->lb1\n"
-    "B.DIM zero, %c4, ->lb2\n"
-    "B.IOT %5, mask=1111, last, ->%0<%Z6>\n"
-    ""
-    : "=Tr"(dst.data())
-    : "i"(type_traits<typename tile_shape_in::DType>::TypeCode),
-      "i"(tile_shape_in::ValidCol),
-      "i"(tile_shape_in::ValidRow),
-      "i"(tile_shape_in::Cols),
-      "Tr"(src.data()),
-      "i"(tile_type_traits<typename tile_shape_out::TileDType>::TilesizeCode),
-      [ElemLayout] "i"(local_layout_code_v<tile_shape_in>)
-  );  } else if constexpr (tile_shape_in::ValidCol > 0 && tile_shape_in::ValidRow < 0) {
-  asm volatile(
-    "BSTART.TEPL 92, %D1\n"
-    PTO_ELEMENTWISE_LAYOUT_ASM
-    "B.DIM zero, %c2, ->lb0\n"
-    "B.DIM %[src____dimrow], 0, ->lb1\n"
-    "B.DIM zero, %c4, ->lb2\n"
-    "B.IOT %5, mask=1111, last, ->%0<%Z6>\n"
-    ""
-    : "=Tr"(dst.data())
-    : "i"(type_traits<typename tile_shape_in::DType>::TypeCode),
-      "i"(tile_shape_in::ValidCol),
-      [src____dimrow] "r"(src.GetValidRow()),
-      "i"(tile_shape_in::Cols),
-      "Tr"(src.data()),
-      "i"(tile_type_traits<typename tile_shape_out::TileDType>::TilesizeCode),
-      [ElemLayout] "i"(local_layout_code_v<tile_shape_in>)
-  );  } else if constexpr (tile_shape_in::ValidCol < 0 && tile_shape_in::ValidRow > 0) {
-  asm volatile(
-    "BSTART.TEPL 92, %D1\n"
-    PTO_ELEMENTWISE_LAYOUT_ASM
-    "B.DIM %[src____dimcol], 0, ->lb0\n"
-    "B.DIM zero, %c3, ->lb1\n"
-    "B.DIM zero, %c4, ->lb2\n"
-    "B.IOT %5, mask=1111, last, ->%0<%Z6>\n"
-    ""
-    : "=Tr"(dst.data())
-    : "i"(type_traits<typename tile_shape_in::DType>::TypeCode),
-      [src____dimcol] "r"(src.GetValidCol()),
-      "i"(tile_shape_in::ValidRow),
-      "i"(tile_shape_in::Cols),
-      "Tr"(src.data()),
-      "i"(tile_type_traits<typename tile_shape_out::TileDType>::TilesizeCode),
-      [ElemLayout] "i"(local_layout_code_v<tile_shape_in>)
-  );  } else {
-  asm volatile(
-    "BSTART.TEPL 92, %D1\n"
-    PTO_ELEMENTWISE_LAYOUT_ASM
-    "B.DIM %[src____dimcol], 0, ->lb0\n"
-    "B.DIM %[src____dimrow], 0, ->lb1\n"
-    "B.DIM zero, %c4, ->lb2\n"
-    "B.IOT %5, mask=1111, last, ->%0<%Z6>\n"
-    ""
-    : "=Tr"(dst.data())
-    : "i"(type_traits<typename tile_shape_in::DType>::TypeCode),
-      [src____dimcol] "r"(src.GetValidCol()),
-      [src____dimrow] "r"(src.GetValidRow()),
-      "i"(tile_shape_in::Cols),
-      "Tr"(src.data()),
-      "i"(tile_type_traits<typename tile_shape_out::TileDType>::TilesizeCode),
-      [ElemLayout] "i"(local_layout_code_v<tile_shape_in>)
-  );  }
+namespace pto_column_arg_detail {
+
+template <is_tile_data_v Dst>
+PTO_SHARED_INLINE constexpr int cube_result_width(int columns) {
+  // The public column ARG destination dtype is always U32, including views.
+  constexpr int Cell = Dst::BFractal == BLayout::CubeM16 ? 2 : 1;
+  return ((columns + Cell - 1) / Cell) * Cell;
 }
 
-// TCOLARGMIN: col argmin (DavinciOO ext)
-template <is_tile_data_v tile_shape_out, is_tile_data_v tile_shape_in>
-void TCOLARGMIN(tile_shape_out &dst, tile_shape_in &src) {
-  PTO_NO_SUBTILE_VIEW_ASSERT(tile_shape_in);
-  // ASL (SelectedBundleComparisonShapeMatches): B.DIM describes the SOURCE
-  // geometry (ValidCol/ValidRow/Col); LB1 must equal the source valid rows.
-  // The destination is rule-derived: exactly one valid row (1 x N) with the
-  // source column geometry.
-  static_assert(tile_shape_out::ValidRow == DYNAMIC || tile_shape_out::ValidRow == 1,
-                "TCOLARGMIN destination must have exactly one valid row (1 x N)");
-  static_assert(tile_shape_out::ValidCol == DYNAMIC ||
-                    (tile_shape_out::ValidCol == tile_shape_in::ValidCol &&
-                     tile_shape_out::Cols == tile_shape_in::Cols),
-                "TCOLARGMIN destination columns must match the source columns");
-  static_assert(tile_shape_out::BFractal == tile_shape_in::BFractal,
-                "TCOLARGMIN destination layout must match the source "
-                "layout (B.DATR.Layout is shared by both operands)");
-  if constexpr (tile_shape_in::ValidCol > 0 && tile_shape_in::ValidRow > 0) {
-  asm volatile(
-    "BSTART.TEPL 93, %D1\n"
-    PTO_ELEMENTWISE_LAYOUT_ASM
-    "B.DIM zero, %c2, ->lb0\n"
-    "B.DIM zero, %c3, ->lb1\n"
-    "B.DIM zero, %c4, ->lb2\n"
-    "B.IOT %5, mask=1111, last, ->%0<%Z6>\n"
-    ""
-    : "=Tr"(dst.data())
-    : "i"(type_traits<typename tile_shape_in::DType>::TypeCode),
-      "i"(tile_shape_in::ValidCol),
-      "i"(tile_shape_in::ValidRow),
-      "i"(tile_shape_in::Cols),
-      "Tr"(src.data()),
-      "i"(tile_type_traits<typename tile_shape_out::TileDType>::TilesizeCode),
-      [ElemLayout] "i"(local_layout_code_v<tile_shape_in>)
-  );  } else if constexpr (tile_shape_in::ValidCol > 0 && tile_shape_in::ValidRow < 0) {
-  asm volatile(
-    "BSTART.TEPL 93, %D1\n"
-    PTO_ELEMENTWISE_LAYOUT_ASM
-    "B.DIM zero, %c2, ->lb0\n"
-    "B.DIM %[src____dimrow], 0, ->lb1\n"
-    "B.DIM zero, %c4, ->lb2\n"
-    "B.IOT %5, mask=1111, last, ->%0<%Z6>\n"
-    ""
-    : "=Tr"(dst.data())
-    : "i"(type_traits<typename tile_shape_in::DType>::TypeCode),
-      "i"(tile_shape_in::ValidCol),
-      [src____dimrow] "r"(src.GetValidRow()),
-      "i"(tile_shape_in::Cols),
-      "Tr"(src.data()),
-      "i"(tile_type_traits<typename tile_shape_out::TileDType>::TilesizeCode),
-      [ElemLayout] "i"(local_layout_code_v<tile_shape_in>)
-  );  } else if constexpr (tile_shape_in::ValidCol < 0 && tile_shape_in::ValidRow > 0) {
-  asm volatile(
-    "BSTART.TEPL 93, %D1\n"
-    PTO_ELEMENTWISE_LAYOUT_ASM
-    "B.DIM %[src____dimcol], 0, ->lb0\n"
-    "B.DIM zero, %c3, ->lb1\n"
-    "B.DIM zero, %c4, ->lb2\n"
-    "B.IOT %5, mask=1111, last, ->%0<%Z6>\n"
-    ""
-    : "=Tr"(dst.data())
-    : "i"(type_traits<typename tile_shape_in::DType>::TypeCode),
-      [src____dimcol] "r"(src.GetValidCol()),
-      "i"(tile_shape_in::ValidRow),
-      "i"(tile_shape_in::Cols),
-      "Tr"(src.data()),
-      "i"(tile_type_traits<typename tile_shape_out::TileDType>::TilesizeCode),
-      [ElemLayout] "i"(local_layout_code_v<tile_shape_in>)
-  );  } else {
-  asm volatile(
-    "BSTART.TEPL 93, %D1\n"
-    PTO_ELEMENTWISE_LAYOUT_ASM
-    "B.DIM %[src____dimcol], 0, ->lb0\n"
-    "B.DIM %[src____dimrow], 0, ->lb1\n"
-    "B.DIM zero, %c4, ->lb2\n"
-    "B.IOT %5, mask=1111, last, ->%0<%Z6>\n"
-    ""
-    : "=Tr"(dst.data())
-    : "i"(type_traits<typename tile_shape_in::DType>::TypeCode),
-      [src____dimcol] "r"(src.GetValidCol()),
-      [src____dimrow] "r"(src.GetValidRow()),
-      "i"(tile_shape_in::Cols),
-      "Tr"(src.data()),
-      "i"(tile_type_traits<typename tile_shape_out::TileDType>::TilesizeCode),
-      [ElemLayout] "i"(local_layout_code_v<tile_shape_in>)
-  );  }
+template <int Opcode, is_tile_data_v Dst, is_tile_data_v Src>
+PTO_SHARED_INLINE void reduce(Dst &dst, Src &src) {
+  PTO_NO_SUBTILE_VIEW_ASSERT(Dst);
+  PTO_NO_SUBTILE_VIEW_ASSERT(Src);
+  static_assert(Dst::BFractal == Src::BFractal,
+                "TCOLARG destination layout must match the source layout");
+  static_assert(Dst::ValidRow == DYNAMIC || Dst::ValidRow == 1,
+                "TCOLARG destination must have exactly one valid row");
+  constexpr bool Cube = Dst::BFractal == BLayout::CubeM16 ||
+                        Dst::BFractal == BLayout::CubeM32;
+  // B.DIM describes the source. The output uses one valid row and an
+  // independent U32 CELL width for CUBE, or the source pitch for RowMajor.
+  if constexpr (Src::ValidCol != DYNAMIC && Dst::ValidCol != DYNAMIC)
+    static_assert(Dst::ValidCol == Src::ValidCol,
+                  "TCOLARG destination valid columns must match the source");
+  if constexpr (Src::ValidCol != DYNAMIC)
+    static_assert(Src::ValidCol <= Dst::Cols,
+                  "TCOLARG destination cannot hold the source valid columns");
+  if constexpr (!Cube) {
+    static_assert(Dst::PhysicalCols == Src::PhysicalCols,
+                  "TCOLARG destination physical columns must match the source");
+  } else if constexpr (Src::ValidCol != DYNAMIC || Dst::ValidCol != DYNAMIC) {
+    constexpr int Columns =
+        Src::ValidCol != DYNAMIC ? Src::ValidCol : Dst::ValidCol;
+    static_assert(Dst::PhysicalCols == cube_result_width<Dst>(Columns),
+                  "TCOLARG destination physical columns must match U32 CELL "
+                  "geometry");
+  }
+
+  const int columns = src.GetValidCol();
+  const int rows = src.GetValidRow();
+  if constexpr (Src::ValidCol == DYNAMIC) {
+    if (columns <= 0 || columns > Src::Cols || columns > Dst::Cols) {
+      __builtin_trap();
+      return;
+    }
+    if constexpr (Dst::ValidCol != DYNAMIC) {
+      if (columns != Dst::ValidCol) {
+        __builtin_trap();
+        return;
+      }
+    } else if constexpr (Cube) {
+      if (Dst::PhysicalCols != cube_result_width<Dst>(columns)) {
+        __builtin_trap();
+        return;
+      }
+    }
+  }
+  if constexpr (Src::ValidRow == DYNAMIC) {
+    if (rows <= 0 || rows > Src::Rows) {
+      __builtin_trap();
+      return;
+    }
+  }
+
+  if constexpr (Src::ValidCol > 0 && Src::ValidRow > 0) {
+    asm volatile(
+      "BSTART.TEPL %c[Opcode], %D1\n"
+      PTO_ELEMENTWISE_LAYOUT_ASM
+      "B.DIM zero, %c2, ->lb0\n"
+      "B.DIM zero, %c3, ->lb1\n"
+      "B.DIM zero, %c4, ->lb2\n"
+      "B.IOT %5, mask=1111, last, ->%0<%Z6>\n"
+      ""
+      : "=Tr"(dst.data())
+      : "i"(type_traits<typename Src::DType>::TypeCode),
+        "i"(Src::ValidCol),
+        "i"(Src::ValidRow),
+        "i"(Src::PhysicalCols),
+        "Tr"(src.data()),
+        "i"(tile_type_traits<typename Dst::TileDType>::TilesizeCode),
+        [Opcode] "i"(Opcode),
+        [ElemLayout] "i"(local_layout_code_v<Src>)
+    );
+  } else if constexpr (Src::ValidCol > 0 && Src::ValidRow < 0) {
+    asm volatile(
+      "BSTART.TEPL %c[Opcode], %D1\n"
+      PTO_ELEMENTWISE_LAYOUT_ASM
+      "B.DIM zero, %c2, ->lb0\n"
+      "B.DIM %[src____dimrow], 0, ->lb1\n"
+      "B.DIM zero, %c4, ->lb2\n"
+      "B.IOT %5, mask=1111, last, ->%0<%Z6>\n"
+      ""
+      : "=Tr"(dst.data())
+      : "i"(type_traits<typename Src::DType>::TypeCode),
+        "i"(Src::ValidCol),
+        [src____dimrow] "r"(rows),
+        "i"(Src::PhysicalCols),
+        "Tr"(src.data()),
+        "i"(tile_type_traits<typename Dst::TileDType>::TilesizeCode),
+        [Opcode] "i"(Opcode),
+        [ElemLayout] "i"(local_layout_code_v<Src>)
+    );
+  } else if constexpr (Src::ValidCol < 0 && Src::ValidRow > 0) {
+    asm volatile(
+      "BSTART.TEPL %c[Opcode], %D1\n"
+      PTO_ELEMENTWISE_LAYOUT_ASM
+      "B.DIM %[src____dimcol], 0, ->lb0\n"
+      "B.DIM zero, %c3, ->lb1\n"
+      "B.DIM zero, %c4, ->lb2\n"
+      "B.IOT %5, mask=1111, last, ->%0<%Z6>\n"
+      ""
+      : "=Tr"(dst.data())
+      : "i"(type_traits<typename Src::DType>::TypeCode),
+        [src____dimcol] "r"(columns),
+        "i"(Src::ValidRow),
+        "i"(Src::PhysicalCols),
+        "Tr"(src.data()),
+        "i"(tile_type_traits<typename Dst::TileDType>::TilesizeCode),
+        [Opcode] "i"(Opcode),
+        [ElemLayout] "i"(local_layout_code_v<Src>)
+    );
+  } else {
+    asm volatile(
+      "BSTART.TEPL %c[Opcode], %D1\n"
+      PTO_ELEMENTWISE_LAYOUT_ASM
+      "B.DIM %[src____dimcol], 0, ->lb0\n"
+      "B.DIM %[src____dimrow], 0, ->lb1\n"
+      "B.DIM zero, %c4, ->lb2\n"
+      "B.IOT %5, mask=1111, last, ->%0<%Z6>\n"
+      ""
+      : "=Tr"(dst.data())
+      : "i"(type_traits<typename Src::DType>::TypeCode),
+        [src____dimcol] "r"(columns),
+        [src____dimrow] "r"(rows),
+        "i"(Src::PhysicalCols),
+        "Tr"(src.data()),
+        "i"(tile_type_traits<typename Dst::TileDType>::TilesizeCode),
+        [Opcode] "i"(Opcode),
+        [ElemLayout] "i"(local_layout_code_v<Src>)
+    );
+  }
+
+  if constexpr (Dst::ValidRow == DYNAMIC || Dst::ValidCol == DYNAMIC)
+    dst.SetValidShape(1, columns);
+}
+
+} // namespace pto_column_arg_detail
+
+template <is_tile_data_v Dst, is_tile_data_v Src>
+void TCOLARGMAX(Dst &dst, Src &src) {
+  static_assert(std::is_same_v<typename Dst::DType, uint32_t>,
+                "TCOLARGMAX destination must use U32 indices");
+  pto_column_arg_detail::reduce<92>(dst, src);
+}
+
+template <is_tile_data_v Dst, is_tile_data_v Src>
+void TCOLARGMIN(Dst &dst, Src &src) {
+  static_assert(std::is_same_v<typename Dst::DType, uint32_t>,
+                "TCOLARGMIN destination must use U32 indices");
+  pto_column_arg_detail::reduce<93>(dst, src);
 }
 
 namespace pto_row_expand_user_dims {
@@ -20554,7 +20849,7 @@ void pto_prefix_row_expand(tile_shape_out &dst, matrix &src0, View &src1) {
     : "=Tr"(dst.data())
     : "i"(type_traits<typename matrix::DType>::TypeCode),
       "Tr"(src0.data()),
-      "Tr"(src1.data()),
+      "Tr"(src1.parent().data()),
       "i"(tile_type_traits<typename tile_shape_out::TileDType>::TilesizeCode),
       "r"(prefix_base_units),
       [Opcode] "i"(Opcode),

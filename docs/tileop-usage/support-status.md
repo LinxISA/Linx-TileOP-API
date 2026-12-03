@@ -48,10 +48,11 @@ rollback、definedness 或 memory-order 语义。
 | `IndexedByteRange` | 全部 23 个 indexed TLSU wrapper；有符号 i64 字节边界 | PR #424 开发扩展；LLVM `b19e8c0e184c` 的 `R` 约束及 lowering；未知范围使用原重载 |
 
 Predicate 跨调用 ABI/spill、GPR 自动适配、与 element-if 隐式 mask 的桥接尚未提供。
-对象生成、汇编往返不等于模型数值或硬件验收。既有 multi-PE runtime、
-participant mask 与 hosted adapter 保留；本次不宣称完成 #415 的外部启动 ABI 验收。
-#415 的 worker 启动、每 PE 私有栈、PE0 共享初始化、共同 generation-zero SYNC、异常退出与重启
-由外部 compiler-rt/platform 提供；当前头文件与 hosted adapter 不构成完整启动 ABI 验收。
+对象生成、汇编往返不等于模型数值或硬件验收。多 PE common-entry runtime 已补入
+PE0 process/invocation 初始化钩子、generation-zero 屏障和结果汇总，musl 提供固定地址
+static CRT 接入；Linux 提供带 invocation identity 的管理接口，实际 launch backend
+及完整 hosted 服务仍由平台提供。四 PE ELF 回归与各层验证边界见
+[四 PE 启动、协作计算与退出](multi-pe-lifecycle.md)。
 详见 [PredicateCell adapters](predicate-adapters.md)、[范围参数](indexed-tlsu-range.md)。
 
 ### 已发布基线
@@ -71,8 +72,8 @@ participant mask 与 hosted adapter 保留；本次不宣称完成 #415 的外�
 
 ### 编译器组合的已知限制
 
-LLVM `b19e8c0e184c` 已验证本次新增 API 与范围扩展的对象生成，但并非全部
-既有多 PE 接口的兼容构建：该提交不提供 `__LINX_PTO_PE_DOMAIN__`，也不接受
-既有 TileArray transport 使用的 `.reuse` 语法。修改前 `1153ea6477` 也能复现
-同一组 3 项 native participant-mask 测试失败。多 PE 应用仍需同时具备这些能力的
-LLVM 构建；本仓保留其实现与测试，不以本次范围扩展验证替代多 PE 验收。
+TileArray participant-mask transport 需要支持 `.reuse` 语法的 LLVM 构建。
+LLVM `b19e8c0e184c` 与更早的 `1153ea6477` 均曾在该语法上复现 native
+participant-mask 测试失败。当前接口直接携带显式 PE_MASK；helper 通过模板
+参数传递 mask，最终 producer、writer 和 consumer 分别指定，不依赖函数注解。
+多 PE 应用仍需独立完成 compiler、runtime 与同步行为的验收。
