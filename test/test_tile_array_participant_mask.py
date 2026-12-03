@@ -62,10 +62,6 @@ class TileArrayParticipantMaskTest(unittest.TestCase):
             "default_writer(a[0][0]);}",
             False,
         )
-        self.host_compile(
-            "PTO_PE_DOMAIN(8) void owned(){} int main(){ owned(); }",
-            False,
-        )
 
     def native_common(self):
         compiler = os.environ.get("LINX_CXX")
@@ -75,7 +71,8 @@ class TileArrayParticipantMaskTest(unittest.TestCase):
             self.skipTest("set LINX_CXX/LINX_RESOURCE_DIR/LINX_SYSROOT")
         return compiler, [
             compiler, "-std=c++20", "--target=linx64v5-unknown-linux-musl",
-            "-D__linx", "-mlxbc", "-fenable-matrix", "-O2", "-mllvm",
+            "-D__linx", "-mlxbc", "-fenable-matrix", "-O2", "-mno-relax",
+            "-fno-function-sections", "-mllvm",
             "-enable-all-vector-as-tilereg=true", "-resource-dir=" + resource,
             "-mllvm", "-linxv5-enable-generic-element=true",
             "-fno-vectorize", "-fno-slp-vectorize", "-Werror=unknown-pragmas",
@@ -119,17 +116,59 @@ class TileArrayParticipantMaskTest(unittest.TestCase):
                     r"BSTART(?:\.TLSU\s+|\.)TMOV\b[\s\S]*?(?=BSTART|$)", pe0_asm
                 ) if "B.ASSEMBLE" in block
             ]
-            self.assertEqual(len(assembly_blocks), 4)
+            # A retained four-iteration loop has three static writer sites:
+            # FIRST, a repeated middle writer, and LAST. Full unrolling has
+            # four. Check the phase protocol as well as every site's PE mask.
+            self.assertIn(len(assembly_blocks), (3, 4))
             for block in assembly_blocks:
                 self.assertRegex(block, r"B\.IOT[^\n]*mask=1000")
                 self.assertNotRegex(block, r"B\.IOT[^\n]*mask=1111")
             self.assertRegex(pe0_asm, r"B\.ASSEMBLE\s+1, 0, [^,]+, 0, 1")
-            self.assertRegex(pe0_asm, r"BSTART\.TEPL\s+TXOR")
+            self.assertRegex(pe0_asm, r"B\.ASSEMBLE\s+0, 1,")
             self.assertEqual(
-                len(re.findall(r"BSTART(?:\.TLSU\s+|\.)TSTORE\b", pe0_asm)), 2
+                len(re.findall(r"BSTART(?:\.TLSU\s+|\.)TSTORE\b", pe0_asm)), 1
             )
             default_asm = dumped.stdout[dumped.stdout.index("<assemble_default"):]
             self.assertRegex(default_asm, r"B\.IOT[^\n]*mask=1111")
+            self.assertNotRegex(default_asm, r"B\.IOT[^\n]*mask=1000")
+            self.assertRegex(default_asm, r"BSTART\.TEPL\s+TXOR")
+            # Every PE0 producer, writer and consumer must use the template
+            # mask. No function annotation rewrites an implicit default.
+            self.assertNotRegex(pe0_asm, r"B\.IOT[^\n]*mask=1111")
+
+            assembly = work / "mask.s"
+            transport = work / "transport.o"
+            roundtrip = work / "roundtrip.o"
+            # Check round-trip encoding for the explicit transport pipeline.
+            # The independent element-for probe above also emits legacy
+            # arithmetic pseudos whose text parser is outside this contract.
+            transport_common = common + ["-DPTO_TEST_MASK_TRANSPORT_ONLY"]
+            result = subprocess.run(
+                transport_common + ["-c", str(FIXTURE), "-o", str(transport)],
+                text=True, capture_output=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = subprocess.run(
+                transport_common + ["-S", str(FIXTURE), "-o", str(assembly)],
+                text=True, capture_output=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = subprocess.run([
+                str(Path(compiler).parent / "llvm-mc"), "-triple=linx64v5",
+                "-filetype=obj", str(assembly), "-o", str(roundtrip),
+            ], text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for artifact in (transport, roundtrip):
+                result = subprocess.run([
+                    str(Path(compiler).parent / "llvm-objcopy"),
+                    "--dump-section=.text=" + str(artifact) + ".text",
+                    str(artifact),
+                ], text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                Path(str(transport) + ".text").read_bytes(),
+                Path(str(roundtrip) + ".text").read_bytes(),
+            )
 
     def test_native_nondefault_mask_rejects_unadapted_tcvt(self):
         _, common = self.native_common()
@@ -147,48 +186,6 @@ class TileArrayParticipantMaskTest(unittest.TestCase):
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("no matching function", result.stderr)
-
-    def test_native_function_domain_annotation(self):
-        _, common = self.native_common()
-        with tempfile.TemporaryDirectory(prefix="pe-domain-annotation-") as work:
-            source = Path(work) / "domain.cpp"
-            ir = Path(work) / "domain.ll"
-            source.write_text(
-                "#include <common/pto_tile_region.hpp>\n"
-                "PTO_PE_DOMAIN(8) void owned(unsigned *p){ *p = 8; }\n"
-            )
-            result = subprocess.run(
-                common + ["-S", "-emit-llvm", str(source), "-o", str(ir)],
-                text=True, capture_output=True,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            text = ir.read_text()
-            self.assertIn('c"pto.pe_domain\\00"', text)
-            self.assertRegex(text, r"@\.args = .*\{ i32 8 \}")
-
-    def test_native_rejects_tile_reference_domain_boundary(self):
-        _, common = self.native_common()
-        with tempfile.TemporaryDirectory(prefix="pe-domain-tile-boundary-") as work:
-            source = Path(work) / "bad.cpp"
-            source.write_text(
-                "#include <common/pto_tileop.hpp>\n"
-                "using namespace pto;\n"
-                "using Tile128=ElementTile<unsigned,128>;\n"
-                "__attribute__((noinline)) static void consume("
-                "Tile128 &input, unsigned *output){Tile128 result;"
-                "TADDS(result,input,1u); TSTORE(output,result,128);}\n"
-                "PTO_PE_DOMAIN(8) void bad(Tile128 &input, unsigned *output){"
-                "consume(input,output);}\n"
-            )
-            result = subprocess.run(
-                common + ["-c", str(source), "-o", str(Path(work) / "bad.o")],
-                text=True, capture_output=True,
-            )
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn(
-                "Tile-reference arguments may not cross a function PE domain boundary",
-                result.stderr,
-            )
 
 
 if __name__ == "__main__":

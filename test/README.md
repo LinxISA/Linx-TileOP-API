@@ -35,6 +35,49 @@ using golden cmp.py to compare python result with tileop_c result
 
 # run case
 
+## TCVT producer capacity regression (#330)
+
+```sh
+LINX_CXX=/path/to/clang++ LINX_SYSROOT=/path/to/sysroot \
+LINX_TEST_CXXFLAGS='-mlinx-runtime-intra-abi -fno-exceptions -fno-builtin' \
+  python3 test/test_tcvt_select_regressions.py -v
+```
+
+The odd-column cases compile TLOAD → TCVT → TSTORE, check the emitted TSize
+and dimensions, and reject destinations that cannot hold the producer's full
+physical rows. FP16/BF16 and both row-padded FP4 formats are covered. Use a
+compiler with the paired odd-row descriptor capacity fix; syntax-only checks
+cannot validate that backend path. These tests do not execute on a model or
+hardware.
+
+## Packed BF16 / legacy SIMT issue #325
+
+```sh
+LINX_CXX=/path/to/clang++ LINX_SYSROOT=/path/to/sysroot \
+  python3 test/test_issue325_legacy_simt.py -v
+python3 test/test_packed_bits.py -v
+```
+
+The contract test checks Janus packed conversion/addition, legacy SIMT
+rejection, unsupported controls and invalid operand types. Raw-bit tests
+cover floating and integer carriers. Run the independent numerical oracle:
+
+```sh
+python3 test/test_packed_bf16_numeric.py NumericHost -v
+LINX_CXX=/path/to/clang++ LINX_SYSROOT=/path/to/sysroot \
+LINX_MODEL_ROOT=/path/to/SuperScalarModel \
+LINX_BF16_ARTIFACT_DIR=/tmp/issue325-results \
+  python3 test/test_packed_bf16_numeric.py -v
+```
+
+The target test uses the model's documented `--stop_pc` observer at a separate
+function reached after all outputs are stored. It verifies numerical results,
+not formal kernel End or multi-PE lifecycle behavior. Compiler and model scalar
+memory encodings must match. Without
+`LINX_MODEL_ROOT`, target numerical execution is explicitly skipped. Optional
+`LINX_BUILTINS` points to compiler-rt for an in-tree Clang. See
+[the software profile and migration](../docs/tileop-usage/migration/legacy-simt-packed-bf16.md).
+
 ## set qemu simulator binary
 Method 1: change the `QEMU` variable in Makefile.common to the qemu-linx binary location
 
@@ -78,12 +121,11 @@ must report that failure rather than disabling the check.
 
 
 
-The harness prints the actual compiler version and the gate records its
-resolved source SHA. The required gate uses development pin b19e8c0e184c.
-For 0.59 release-pair validation, rerun with the 0.59 compiler and its sysroot,
-the unmodified candidate headers, and a compatible model. The release pairing
-and the existing error-path printf Scalar shareability failure are tracked in
-[LLVM #164](https://github.com/LinxISA/llvm-project/issues/164).
+The harness prints the compiler version and SHA. CI runs it with the
+0.59 compiler and its matched musl runtime using the shared compile gate
+settings described above. For another 0.59 release pairing, run with that
+compiler and its matched runtime and sysroot, and use a compatible model
+to check the results. LLVM #164 tracks the remaining Tile ABI work.
 
 Set LINX_TEST_OUTPUT_DIR to retain IR, objects, disassembly, commands,
 stdout/stderr, exit codes and compiler version in a unique subdirectory per

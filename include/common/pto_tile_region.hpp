@@ -64,13 +64,6 @@ inline constexpr int local_layout_code_v =
   ".elseif %c[PEMask] == 15\n" PREFIX "1111" SUFFIX                        \
   ".endif\n"
 
-#if defined(__LINX_PTO_PE_DOMAIN__)
-#define PTO_PE_DOMAIN(Mask) \
-  __attribute__((annotate("pto.pe_domain", Mask), noinline))
-#else
-#define PTO_PE_DOMAIN(Mask) \
-  __attribute__((unavailable("PTO_PE_DOMAIN requires compiler support for __LINX_PTO_PE_DOMAIN__")))
-#endif
 namespace region {
 
 template <typename...>
@@ -223,16 +216,17 @@ public:
   static constexpr int TilesizeCode = SubTile::TilesizeCode;
   static constexpr bool IsValidActiveSize = SubTile::IsValidActiveSize;
 
-  explicit ReductionPrefixView(Parent &parent) : parent_(&parent) {}
+  __attribute__((always_inline)) explicit ReductionPrefixView(Parent &parent)
+      : parent_(&parent) {}
 
   using reduction_prefix_parent = Parent;
 
-  Parent &parent() const { return *parent_; }
-  decltype(auto) data() { return parent_->data(); }
-  decltype(auto) data() const { return parent_->data(); }
-  int GetValidRow() const { return ValidRow; }
-  int GetValidCol() const { return ValidCol; }
-  std::uintptr_t GetRangeBase() const { return 0; }
+  __attribute__((always_inline)) Parent &parent() const { return *parent_; }
+  __attribute__((always_inline)) decltype(auto) data() { return parent_->data(); }
+  __attribute__((always_inline)) decltype(auto) data() const { return parent_->data(); }
+  __attribute__((always_inline)) int GetValidRow() const { return ValidRow; }
+  __attribute__((always_inline)) int GetValidCol() const { return ValidCol; }
+  __attribute__((always_inline)) std::uintptr_t GetRangeBase() const { return 0; }
 
 private:
   Parent *parent_;
@@ -442,25 +436,31 @@ public:
                               type_traits<typename SubTile::DType>::bits];
 #endif
 
-  TileArray() = default;
+  // Keep the register carrier and assembly slot metadata visible together.
+  // An out-of-line accessor must not save an OPEN parent through C++ memory.
+  __attribute__((always_inline)) TileArray() = default;
   TileArray(const TileArray &) = delete;
   TileArray &operator=(const TileArray &) = delete;
   TileArray(TileArray &&) = default;
   TileArray &operator=(TileArray &&) = default;
 
 #ifdef __linx
-  ParentRegisterType &data() { return data_.Register; }
-  ParentCarrier &carrier() { return data_; }
+  __attribute__((always_inline)) ParentRegisterType &data() {
+    return data_.Register;
+  }
+  __attribute__((always_inline)) ParentCarrier &carrier() { return data_; }
 #else
-  ParentCarrier &data() { return data_; }
-  ParentCarrier &carrier() { return data_; }
+  __attribute__((always_inline)) ParentCarrier &data() { return data_; }
+  __attribute__((always_inline)) ParentCarrier &carrier() { return data_; }
 #endif
 
   class Row {
   public:
-    Row(TileArray &array, int row) : array_(&array), row_(row) {}
+    __attribute__((always_inline)) Row(TileArray &array, int row)
+        : array_(&array), row_(row) {}
 
-    TileArrayOutputRef<SubTile, ParticipantMask> operator[](int col) {
+    __attribute__((always_inline)) TileArrayOutputRef<SubTile, ParticipantMask>
+    operator[](int col) {
       return array_->makeOutputRef(row_, col);
     }
 
@@ -469,11 +469,12 @@ public:
     int row_;
   };
 
-  Row operator[](int row) { return Row(*this, row); }
-  Row row(int row) { return Row(*this, row); }
+  __attribute__((always_inline)) Row operator[](int row) { return Row(*this, row); }
+  __attribute__((always_inline)) Row row(int row) { return Row(*this, row); }
 
 private:
-  TileArrayOutputRef<SubTile, ParticipantMask> makeOutputRef(int row, int col) {
+  __attribute__((always_inline)) TileArrayOutputRef<SubTile, ParticipantMask>
+  makeOutputRef(int row, int col) {
     return TileArrayOutputRef<SubTile, ParticipantMask>(data_, row, col, Cols,
                                        Rows * Cols, ParentSizeCode);
   }
@@ -489,11 +490,13 @@ public:
   template <typename, int, int, unsigned>
   friend class TileArray;
 
-  int row() const { return row_; }
-  int col() const { return col_; }
-  int ordinal() const { return row_ * array_cols_ + col_; }
-  int slot_count() const { return slot_count_; }
-  std::uintptr_t range_base_units() const {
+  __attribute__((always_inline)) int row() const { return row_; }
+  __attribute__((always_inline)) int col() const { return col_; }
+  __attribute__((always_inline)) int ordinal() const {
+    return row_ * array_cols_ + col_;
+  }
+  __attribute__((always_inline)) int slot_count() const { return slot_count_; }
+  __attribute__((always_inline)) std::uintptr_t range_base_units() const {
     static_assert(SubTile::LogicalTileBytes % range::RangeAddressUnitBytes == 0,
                   "Tile assembly offsets must be representable in 128B units");
     return static_cast<std::uintptr_t>(
@@ -525,7 +528,7 @@ public:
   using TileDType = typename SubTile::TileDType;
 
   template <int ParentSizeCode>
-  auto &parent_data() {
+  __attribute__((always_inline)) auto &parent_data() {
     static_assert(ParentSizeCode >= 1 && ParentSizeCode <= 12);
     constexpr std::size_t ParentBytes =
         static_cast<std::size_t>(128) << (ParentSizeCode - 1);
@@ -540,14 +543,17 @@ public:
     return *reinterpret_cast<Carrier *>(array_);
 #endif
   }
-  int GetValidRow() const { return ValidRow; }
-  int GetValidCol() const { return ValidCol; }
-  int parent_size_code() const { return parent_size_code_; }
+  __attribute__((always_inline)) int GetValidRow() const { return ValidRow; }
+  __attribute__((always_inline)) int GetValidCol() const { return ValidCol; }
+  __attribute__((always_inline)) int parent_size_code() const {
+    return parent_size_code_;
+  }
 
 private:
   template <typename, int, int, unsigned>
   friend class TileArray;
   template <typename Carrier>
+  __attribute__((always_inline))
   TileArrayOutputRef(Carrier &array, int row, int col, int array_cols,
                      int slot_count, int parent_size_code)
       : array_(&array), row_(row), col_(col), array_cols_(array_cols),
@@ -642,7 +648,7 @@ inline constexpr bool is_element_assembly_fragment_v = [] {
 }();
 
 template <typename SubTile, typename Parent>
-auto TREDUCEPREFIXVIEW(Parent &parent)
+__attribute__((always_inline)) inline auto TREDUCEPREFIXVIEW(Parent &parent)
     -> region::ReductionPrefixView<Parent, SubTile> {
   return region::ReductionPrefixView<Parent, SubTile>(parent);
 }
@@ -953,6 +959,7 @@ decltype(auto) TPARTELEMENT(const TileType &tile) {
 
 template <typename Parent, typename SubTile, int Rows, int Cols,
           unsigned ParticipantMask>
+__attribute__((always_inline))
 auto TASSEMBLY(region::TileArray<SubTile, Rows, Cols, ParticipantMask> &&array) -> Parent {
   static_assert(std::is_same_v<typename Parent::DType,
                                typename SubTile::DType>,
@@ -978,7 +985,16 @@ auto TASSEMBLY(region::TileArray<SubTile, Rows, Cols, ParticipantMask> &&array) 
                                typename region::TileArray<SubTile, Rows,
                                                           Cols, ParticipantMask>::ParentCarrier>,
                 "TASSEMBLY parent and TileArray carriers must match");
-  result.assignData(array.carrier());
+  // Closing an assembly forwards the register value. Passing the aggregate
+  // carrier through assignData can materialize a byte copy in scalar memory,
+  // which also loses the writers' explicit PE mask.
+  if constexpr (std::is_array_v<
+                    std::remove_reference_t<decltype(result.data())>>) {
+    // The host type shim represents register storage as an ordinary array.
+    result.assignData(array.carrier());
+  } else {
+    result.data() = array.data();
+  }
 #endif
   return result;
 }

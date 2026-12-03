@@ -21,6 +21,14 @@ Local `TIMG2COL` 不使用 `fixp::Options`。基础重载从 `dst.GetValidRow()`
 的 packed / one-column source 不能混用，编译期诊断见
 [TCMP 约束](elementwise-tile-tile/logical/TCMP.md)。
 
+## 列 ARG 归约输出形状
+
+[TCOLARGMAX](reduce-and-expand/column/TCOLARGMAX.md) 与
+[TCOLARGMIN](reduce-and-expand/column/TCOLARGMIN.md) 直接从源有效列数 `C`
+推导 U32 输出的有效形状 `1 × C`。RowMajor 保留源行 pitch，M16 输出物理列数为
+`align_up(C, 2)`，M32 为 `C`。成功调用后，动态目的有效维度会更新为归约的结果。
+这些操作的接口没有 `fixp::Options` 参数。
+
 ## 实验性 PredicateCell adapters
 
 `predicate::compare_scalar` 的强类型结果可以直接供给

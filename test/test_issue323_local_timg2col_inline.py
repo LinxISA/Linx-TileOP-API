@@ -61,6 +61,7 @@ class NativeCompilation(unittest.TestCase):
             '-fno-discard-value-names',
             '-fenable-matrix', '-D__linx', '-DENABLE_TENSOR_INSTR',
             '-mllvm', '-enable-all-vector-as-tilereg=true']
+        cls.flags += shlex.split(os.environ.get('LINX_TEST_CXXFLAGS', ''))
         if os.environ.get('LINX_SYSROOT'):
             sysroot = Path(os.environ['LINX_SYSROOT'])
             cls.flags += ['--sysroot=' + str(sysroot), '-nostdinc++',
@@ -91,7 +92,7 @@ class NativeCompilation(unittest.TestCase):
 
     def compile(self, *args, source=SOURCE, directory=None, name='compile'):
         return self.run_logged(directory or self.directory, name,
-                               self.flags + list(args) + [str(source)])
+                               self.flags + list(args) + [str(source)], timeout=300)
 
     def compile_ir(self, name, *flags, source=SOURCE):
         output = self.directory / (name + '.ll')
@@ -151,29 +152,30 @@ class NativeCompilation(unittest.TestCase):
         fence = chr(96) * 3
         example = text.split(fence + 'cpp\n', 1)[1].split(fence, 1)[0]
         cases = {'example_pe0': (16, 16), 'example_tail17': (16, 17)}
-        source = self.directory / 'docs-example.cpp'
-        source.write_text(example)
-        self.check_guards(self.compile_ir('docs-example', '-O2', source=source), cases)
         producer = '  TIMG2COL(dst, src, exampleParams);\n'
         guard = '  if (get_thread_idx() == 0)\n'
         store = '    TSTORE(out, dst);\n'
-        self.assertIn(producer + guard + store, example)
+        body = re.search(r'extern "C" void example_pe0\([^\n]*\n.*?^}', example,
+                         re.M | re.S)[0]
+        self.assertIn(producer + guard + store, body)
         mutations = {
-            'wrong-pe': example.replace(guard, guard.replace('== 0', '== 1')),
-            'no-guard': example.replace(guard, ''),
-            'guarded-producer': example.replace(producer + guard + store,
+            'wrong_pe': (body.replace('== 0', '== 1'), 'consumes an empty shard'),
+            'no_guard': (body.replace(guard, ''), 'consumes an empty shard'),
+            'guarded_producer': (body.replace(producer + guard + store,
                 guard.rstrip() + ' {\n  ' + producer + store + '  }\n'),
+                'skips collective producer'),
         }
-        for name, mutation in mutations.items():
+        source = self.directory / 'docs-example.cpp'
+        source.write_text(example + ''.join(
+            '\n' + mutant.replace('example_pe0', name) + '\n'
+            for name, (mutant, _) in mutations.items()))
+        ir = self.compile_ir('docs-example', '-O2', source=source)
+        self.check_guards(ir, cases)
+        bodies = functions(ir)
+        for name, (_, reason) in mutations.items():
             with self.subTest(mutation=name):
-                self.assertNotEqual(mutation, example)
-                source = self.directory / (name + '.cpp')
-                source.write_text(mutation)
-                body = functions(self.compile_ir(name, '-O2', source=source))['example_pe0']
-                reason = ('skips collective producer' if name == 'guarded-producer'
-                          else 'consumes an empty shard')
                 with self.assertRaisesRegex(AssertionError, reason):
-                    check_paths(body, pe=1, rows=16, m=16)
+                    check_paths(bodies[name], pe=1, rows=16, m=16)
 
     @unittest.skipUnless(os.environ.get('LINX_MODEL_ROOT'),
                          'set LINX_MODEL_ROOT for four-PE golden/canary checks')
@@ -186,6 +188,7 @@ class NativeCompilation(unittest.TestCase):
             '.global _start\n.type _start,@function\n.text\n_start:\n'
             ' bstart.std call main\n c.setret 2, ->ra\n c.bstart.sys fall\n'
             ' addi zero, 0x5e, ->x1\n acrc 1\n c.bstop\n')
+        shutil.copyfile(SOURCE, self.directory / 'fixture.cpp')
         nm = str(Path(self.flags[0]).parent / 'llvm-nm')
         for name, (_, rows) in CASES.items():
             with self.subTest(function=name):
@@ -197,7 +200,7 @@ class NativeCompilation(unittest.TestCase):
                 values = [float(i % 13 - 6) for i in range(128 * 3)]
                 extra = f', {rows}' if name == RUNTIME_CASE else ''
                 source.write_text(
-                    f'#include "{SOURCE}"\n'
+                    '#include "../fixture.cpp"\n'
                     'alignas(128) float input[] = {' +
                     ','.join(repr(v) + 'f' for v in values) + '};\n'
                     f'alignas(128) float result[{rows * 8 + 16}] = {{' +

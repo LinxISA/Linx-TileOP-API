@@ -22,6 +22,15 @@ class IRContract(unittest.TestCase):
         for pe in range(4):
             check_paths(BASIC, pe, rows=16, m=16)
 
+    def test_pe_independent_validation_branch(self):
+        guarded = BASIC.replace('  %pe =',
+            '  %valid = call i1 @validate()\n'
+            '  br i1 %valid, label %kernel, label %invalid\n'
+            'invalid:\n  call void @llvm.trap()\n  unreachable\n'
+            'kernel:\n  %pe =')
+        for pe in range(4):
+            check_paths(guarded, pe, rows=16, m=16)
+
     def test_wrong_pe_or_missing_guard(self):
         for mutant in (BASIC.replace('i64 %pe, 0', 'i64 %pe, 1'),
                        BASIC.replace('br i1 %guard, label %store, label %exit',

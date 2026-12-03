@@ -153,7 +153,7 @@ def check_paths(body, pe, rows, m, runtime_rows=None):
                 condition = value(branch[1])
                 if condition is None:
                     assert not depends_on_pe(branch[1]), 'unsupported PE guard: ' + line
-                    targets = branch[2:4]
+                    targets = branch.group(2, 3)
                 else:
                     targets = [branch[2] if condition else branch[3]]
                 pending.extend((target, producers, stores) for target in targets)
