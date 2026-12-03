@@ -521,7 +521,7 @@ extern "C" void discarded(float s) {
             ('packed', '__fp16x2 d; float s=0; linx_cvt_packed(d,s,s);', 'legacy SIMT conversion/BF16 API unavailable'),
             ('p2p', '__fp16x2 d,s; linx_cvt(d,s);', 'supports only FP32 to S32'),
             ('as6', '__attribute__((address_space(6))) __fp16x2 *d=nullptr; '
-             '__bf16x2 s; linx_cvt(*d,s);', 'legacy SIMT conversion/BF16 API unavailable'),
+             '__bf16x2 s; linx_cvt(*d,s);', 'supports only FP32 to S32'),
             ('package', '__fp16x2 d; float s=0; linx_cvt_package(d,s,s);', 'legacy SIMT conversion/BF16 API unavailable'),
             ('package_as', 'float s=0; (void)linx_cvt_package_as<__fp16x2>(s,s);', 'legacy SIMT conversion/BF16 API unavailable'),
             ('as', 'double s=0; (void)linx_cvt_as<int32_t>(s);', 'supports only FP32 to S32'),
