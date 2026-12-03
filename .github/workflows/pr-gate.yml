@@ -100,7 +100,16 @@ jobs:
         env:
           LINX_CXX: ${{ env.TOOLCHAIN_INSTALL_DIR }}/bin/clang++
           LINX_SYSROOT: ${{ env.TOOLCHAIN_INSTALL_DIR }}/sysroot
+          PTO_CVT_OUTPUT_DIR: ${{ runner.temp }}/scalar-cvt-fallback
         run: python3 test/test_scalar_cvt.py -v
+
+      - name: Retain scalar conversion fallback evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scalar-cvt-fallback
+          path: ${{ runner.temp }}/scalar-cvt-fallback
+          if-no-files-found: ignore
 
       - name: Check LLVM issue 138 narrow TCMP carriers
         working-directory: tileop-api
@@ -221,3 +230,37 @@ jobs:
           done
           echo "could not merge" >&2
           exit 1
+
+  scalar-cvt-capability:
+    name: Scalar conversion companion compiler capability
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      LLVM_REPO: https://github.com/LinxISA/llvm-project.git
+      LLVM_REF: "0.59"
+      LLVM_PIN: 9079465fafb4ec6bcd6d26a29dae41c08021365c
+      TOOLCHAIN_REPO: LinxISA/linx-toolchain-build
+      TOOLCHAIN_REF: e6a31efb4cfb17f1f1c33265cbf6dbb61bbba156
+      TOOLCHAIN_INSTALL_DIR: ${{ github.workspace }}/toolchain/output/linx_blockisa_llvm_musl
+      LINX_TARGET: linx64v5-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: tileop-api
+      - name: Build companion LLVM and install candidate headers
+        uses: ./tileop-api/.github/actions/prepare-toolchain
+      - name: Check scalar conversion and compiler-defined SIMT matrix
+        working-directory: tileop-api
+        env:
+          LINX_CXX: ${{ env.TOOLCHAIN_INSTALL_DIR }}/bin/clang++
+          LINX_SYSROOT: ${{ env.TOOLCHAIN_INSTALL_DIR }}/sysroot
+          PTO_CVT_REQUIRE_SIMT_CAPABILITY: "1"
+          PTO_CVT_OUTPUT_DIR: ${{ runner.temp }}/scalar-cvt-capability
+        run: python3 test/test_scalar_cvt.py -v
+      - name: Retain scalar conversion evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scalar-cvt-capability
+          path: ${{ runner.temp }}/scalar-cvt-capability
+          if-no-files-found: ignore

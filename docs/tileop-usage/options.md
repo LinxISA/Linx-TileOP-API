@@ -6,6 +6,13 @@
 本文中的 API、字段和合法组合以当前仓库为准；具体矩阵操作是否支持某个属性，还必须同时
 满足对应的 `TMATMUL*`、`TGEMV*` 操作页约束。
 
+## Scalar conversion 舍入选择
+
+`linx_cvt` / `linx_cvt_as` 的调用语法、默认值、支持类型与编译器要求见
+[Janus scalar conversion](scalar-conversion.md)。其历史 `pto::LINX_*`
+selector 不是 `CORE_STATE.FRM` 或 ASL public conversion ordinal，跨空间时
+必须按行为显式转换；映射表见该页。
+
 ## TCMP 窄列 carrier
 
 `fixp::Options` 不改变 `TCMP` 的 source carrier。构造参数 `(rows, 1)`

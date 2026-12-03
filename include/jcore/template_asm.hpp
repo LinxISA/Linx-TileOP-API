@@ -1706,6 +1706,14 @@ asm volatile(
 
 #include "jcore/ScalarCvt.hpp"
 
+// Preserve the names published by this header for existing callers.
+using pto::LinxSat;
+using pto::LINX_NOSAT;
+using pto::LINX_SAT;
+using pto::detail::linx_cvt_false;
+using pto::detail::linx_valid_rmode;
+using pto::detail::linx_valid_sat;
+
 #if defined(__linx_simt) && __linx_simt
 
 #define LINX_CVT_ASM(SRC_TYPE, DST_TYPE, SRC_REG, DST_REG, RMODE, SAT)        \
@@ -2313,24 +2321,31 @@ LINX_CVT_INLINE void linx_cvt_packed(__bf16x2 &dst,
 // P2P or address-space overload can fall through to legacy SIMT assembly.
 template <int RMode = LINX_RNONE, int Sat = LINX_NOSAT, class Dst, class Src>
 LINX_CVT_INLINE void linx_cvt(Dst &dst, const Src &src) {
-  static_assert(linx_valid_rmode<RMode>::value, "invalid cvt RMode");
-  static_assert(linx_valid_sat<Sat>::value, "invalid cvt Sat");
-  if constexpr (std::is_same_v<Dst, int32_t> && std::is_same_v<Src, float>) {
-    if constexpr (linx_valid_rmode<RMode>::value && linx_valid_sat<Sat>::value)
+  static_assert(pto::detail::linx_valid_rmode<RMode>::value, "invalid cvt RMode");
+  static_assert(pto::detail::linx_valid_sat<Sat>::value, "invalid cvt Sat");
+  // Remove only cv qualifiers for type matching. The references retain
+  // their qualifiers and address spaces through the actual load and store.
+  if constexpr (std::is_same_v<std::remove_cv_t<Dst>, int32_t> &&
+                std::is_same_v<std::remove_cv_t<Src>, float>) {
+    if constexpr (std::is_const_v<Dst>) {
+      static_assert(!std::is_const_v<Dst>, "Janus linx_cvt destination must be writable");
+    } else if constexpr (pto::detail::linx_valid_rmode<RMode>::value &&
+                         pto::detail::linx_valid_sat<Sat>::value) {
       dst = pto::detail::scalar_cvt_f32_s32<RMode, Sat>(src);
+    }
   } else {
-    static_assert(linx_cvt_false<Dst, Src>::value,
-                  "Janus linx_cvt supports only FP32 to S32; use TCVT for "
-                  "supported Local Tile conversions");
+    static_assert(pto::detail::linx_cvt_false<Dst, Src>::value,
+                  "Janus linx_cvt supports only FP32 to S32 in the default "
+                  "address space; use TCVT for supported Local Tile conversions");
   }
 }
 
 template <int RMode = LINX_RNONE, int Sat = LINX_NOSAT,
           class Dst, class Src0, class Src1>
 LINX_CVT_INLINE void linx_cvt_packed(Dst &, const Src0 &, const Src1 &) {
-  static_assert(linx_valid_rmode<RMode>::value, "invalid cvt RMode");
-  static_assert(linx_valid_sat<Sat>::value, "invalid cvt Sat");
-  static_assert(linx_cvt_false<Dst, Src0, Src1>::value,
+  static_assert(pto::detail::linx_valid_rmode<RMode>::value, "invalid cvt RMode");
+  static_assert(pto::detail::linx_valid_sat<Sat>::value, "invalid cvt Sat");
+  static_assert(pto::detail::linx_cvt_false<Dst, Src0, Src1>::value,
                 "Janus linx_cvt_packed is unsupported; use TCVT for "
                 "supported Local Tile conversions");
 }

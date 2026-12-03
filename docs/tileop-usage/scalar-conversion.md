@@ -1,19 +1,51 @@
 # Janus scalar conversion
 
-`#include <common/pto_tileop.hpp>` exposes `linx_cvt<RMode, Sat>(dst, src)`.
+`#include <common/pto_tileop.hpp>` exposes these scalar conversion calls:
+
+| Call | Template argument order and defaults |
+| --- | --- |
+| `linx_cvt(dst, src)` | `linx_cvt<RMode=pto::LINX_RNONE, Sat=pto::LINX_NOSAT>(dst, src)` |
+| `linx_cvt_as<Dst>(src)` | Destination type first; RNONE and NOSAT. |
+| `linx_cvt_as<RMode, Sat, Dst>(src)` | Both selectors and destination type are explicit. |
+
 On non-SIMT Janus the supported type pair is FP32 (`float`) to S32
-(`int32_t`). Both `LINX_NOSAT` and `LINX_SAT` are supported. The source is
-read before the destination is written.
+(`int32_t`). Both `pto::LINX_NOSAT` and `pto::LINX_SAT` are supported.
+The source may be const or volatile; the destination may be volatile but
+must be writable. Volatile references perform one source load and one
+destination store. This is a C++ access guarantee; device-specific MMIO
+ordering remains the caller's responsibility. Both objects must exist with
+their declared types in the default address space. Reinterpreting a live
+float as an int32 destination violates the C++ object access rules.
 
 ```cpp
-int32_t result;
-float input = -2.5f;
-linx_cvt<LINX_RNE>(result, input); // -2
-linx_cvt<LINX_RNA>(result, input); // -3
-linx_cvt<LINX_RHB>(result, input); // -2
-auto rounded = linx_cvt_as<LINX_RNE, LINX_NOSAT, int32_t>(input);
-auto default_rounded = linx_cvt_as<int32_t>(input);
+#include <common/pto_tileop.hpp>
+
+int32_t round_input(const float &input) {
+  int32_t result;
+  linx_cvt<pto::LINX_RNE, pto::LINX_SAT>(result, input);
+  return result;
+}
+
+void round_volatile(volatile int32_t &dst, const volatile float &src) {
+  linx_cvt<pto::LINX_RHB>(dst, src); // One read, then one write.
+}
+
+int32_t examples() {
+  const float input = -2.5f;
+  int32_t result;
+  linx_cvt<pto::LINX_RNE>(result, input); // -2
+  linx_cvt<pto::LINX_RNA>(result, input); // -3
+  linx_cvt<pto::LINX_RHB>(result, input); // -2
+  auto rounded = linx_cvt_as<pto::LINX_RNE, pto::LINX_NOSAT, int32_t>(input);
+  auto default_rounded = linx_cvt_as<int32_t>(input);
+  return result + rounded + default_rounded;
+}
 ```
+
+The selectors live in `pto`. Including the public API also preserves the
+historical unqualified names, including `LinxSat`, `LINX_SAT`, and
+`LINX_NOSAT`. Internal validation traits live in `pto::detail`; the
+global trait names remain compatibility aliases in the public API header.
 
 | Mode | FP32 to S32 behavior |
 | --- | --- |
@@ -45,16 +77,51 @@ These result rules follow the common conversion domain at PTO ASL commit
 `asl/tile/model/execution/matrix-quantization.asl`. Native status behavior
 depends on the target implementing that scalar conversion contract.
 
-Other normal type pairs, packed conversion, P2P conversion, and packed
-address-space overloads produce an API diagnostic on Janus. This includes
-`linx_cvt_as`, `linx_cvt_packed`, `linx_cvt_package`, and
-`linx_cvt_package_as`. Use the separately documented `TCVT` API for supported
-Local Tile conversions; its shape, capacity and type rules still apply.
+Other normal type pairs and non-default address spaces produce an API
+diagnostic on Janus, including through both `linx_cvt_as` signatures.
+All packed/package and P2P conversions are unsupported, including
+`linx_cvt_packed`, `linx_cvt_package`, and `linx_cvt_package_as`.
+Use the separately documented `TCVT` API for supported Local Tile conversions;
+its shape, capacity and type rules still apply.
 
-Legacy `v.cvt` overloads are isolated behind the compiler-defined
-`__linx_simt=1` capability on an explicitly selected SIMT target. Do not
-define that macro yourself or enable SIMT for Janus. Compilers without the
-capability macro select the restricted Janus implementation.
+## Selector spaces and compiler compatibility
+
+`LinxRMode` preserves this C++ API's historical B.DATR selector values.
+It is distinct from the ASL public conversion ordinal and scalar
+`CORE_STATE.FRM`. This table follows
+`DecodeBundleRoundingSelection`, `DecodePublicConversionRoundingSelection`,
+and `ResolveScalarFPActiveRoundingMode` in the pinned ASL:
+
+| Behavior | C++ / B.DATR selector | ASL public conversion ordinal | Scalar FRM |
+| --- | --- | --- | --- |
+| Operation default (scalar API fixes RNE) | RNONE=0 | 0 | 0 selects RNE |
+| RNE | 1 | 1 | 0 |
+| RNA | 5 | 2 | No distinct RNA value |
+| RDN / RTM | 3 | 3 | 1 |
+| RUP / RTP | 4 | 4 | 2 |
+| RTZ | 2 | 5 | 3 |
+| RTO | 6 | 6 | No distinct RTO value |
+| RHB | 7 | Unassigned | No distinct RHB value |
+
+FRM values 4..7 resolve to RNE in that ASL; they do not extend the C++
+selector space. Do not write `LINX_*` values directly into FRM or feed
+them to the ASL public conversion decoder. Translate by the intended
+behavior and reject modes absent from the destination space. Header
+static assertions preserve the historical selector values.
+
+Legacy `v.cvt` overloads require a compiler that defines `__linx_simt=1`
+for an explicitly selected SIMT target. The minimum capability implementation
+is companion [LLVM #167](https://github.com/LinxISA/llvm-project/pull/167)
+at `9079465fafb4ec6bcd6d26a29dae41c08021365c` (or a compiler containing
+equivalent changes). Janus remains scalar; target feature overrides must
+make the compiler macro agree with its selected features.
+
+Compilers without this capability macro, including the existing required
+CI pin `b19e8c0e184cd7e3a1fa5ab57b368cbf978c3aa8`, select the restricted
+Janus implementation. This also applies to older SIMT compilers: upgrade
+to the capability implementation before using legacy SIMT conversions.
+Do not define the macro manually. A separate CI job tests the companion
+compiler's macro and IR matrix; the original pin still tests fallback.
 
 ## Verification
 
@@ -65,15 +132,37 @@ PTO_CVT_OUTPUT_DIR=/tmp/scalar-cvt-results \
 python3 test/test_scalar_cvt.py -v
 ```
 
-The test compiles candidate headers into objects at O0/O2/O3, checks native
-conversion mnemonics and invalid calls, and compares the native ELF's memory
-dump to an independent exact rational oracle. Its single-PE debug launcher
-stops at an explicit PC after `main` returns; this proves exported numerical
-results, not the hosted kernel completion protocol. The retained directory contains
-commands, logs, objects, ELF and expected/observed bytes. Without
-`LINX_MODEL_ROOT`, model execution is explicitly skipped. Host checks cover
-the integer correction with an undefined-behavior sanitizer and do not
-establish native execution or numeric-status correctness.
+The test compiles candidate headers at O0/O2/O3 and checks the exact
+primitive independently for each of the 16 Mode/Sat functions, including
+RNONE=RNE and RTO/RHB=FCVTZ. A negative control swaps FCVTN/FCVTZ in an
+isolated header and must fail that same assertion. Other checks cover
+qualified selectors, include order, cv/address-space diagnostics, volatile
+loads/stores and retaining FCVT when the C++ result is discarded.
+
+Host correction runs 165,920 comparisons in a child process with fatal
+UBSan; a known invalid shift must terminate that child unsuccessfully.
+This checks integer correction independently of native primitive selection.
+
+Two separate ELF fixtures export numerical results and sticky numeric
+status. The status fixture clears only CORE_STATE[36:32], then checks
+exact/±zero (0), fractional (NX), finite ±overflow (OF|NX), ±infinity and
+qNaN/sNaN (NV), all modes and saturation settings, with and without an
+existing DZ flag, and with the C++ result used or discarded. It restores
+the saved control state. Status acceptance is independent of value
+acceptance.
+
+ELFs build even without a model; execution is explicitly skipped without
+`LINX_MODEL_ROOT`. When supplied, an incompatible/failing model fails the
+test and retains its logs; it is never counted as a numerical or status
+pass. The single-PE debug launcher stops after `main`; it does not validate
+the hosted kernel completion protocol.
+
+Each `PTO_CVT_OUTPUT_DIR` root receives a unique run subdirectory. Existing
+runs are preserved. Its manifest records compiler version, candidate SHA
+and dirty state, candidate header hash, mode/primitive table, input hash,
+and separate numerical/status outcomes. Commands, exit statuses, timeout
+output, objects, ELF and expected/observed bytes are retained. Without an
+explicit output root the test owns and cleans its temporary directory.
 
 At SSM commit `911702dbcf29561cedb4781c4cbab091dabb8a7e`, the scalar conversion
 dispatcher passes `FRMMode` (RNE=1 through RNA=5) directly to a converter that
