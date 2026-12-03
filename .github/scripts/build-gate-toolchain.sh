@@ -25,9 +25,9 @@ cmake -S "$llvm/llvm" -B "$root/build/build-llvm-musl" -G Ninja \
   -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF -DLINX_USE_LIBC=musl
 # Avoid building unrelated LLVM utilities. The gate needs all listed tools.
 cmake --build "$root/build/build-llvm-musl" --parallel "$threads" --target \
-  clang lld llvm-ar llvm-ranlib llvm-nm llvm-mc llvm-objdump llvm-readobj \
+  clang lld llvm-ar llvm-ranlib llvm-nm llvm-mc llvm-objdump llvm-objcopy llvm-readobj \
   llvm-config clang-resource-headers
-for component in clang lld llvm-ar llvm-ranlib llvm-nm llvm-mc llvm-objdump llvm-readobj llvm-config clang-resource-headers; do
+for component in clang lld llvm-ar llvm-ranlib llvm-nm llvm-mc llvm-objdump llvm-objcopy llvm-readobj llvm-config clang-resource-headers; do
   cmake --install "$root/build/build-llvm-musl" --component "$component"
 done
 for tool in clang clang++; do
