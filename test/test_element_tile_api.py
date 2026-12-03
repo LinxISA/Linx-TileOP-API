@@ -89,9 +89,9 @@ static_assert(std::is_same_v<
     typename TileArray<ElementTile<int32_t,32>,1,16>::ParentCarrier,
     typename ElementTile<int32_t,512>::TileDType>);
 template<class T> concept HasElements = requires(T& tile) { TPARTELEMENT(tile); };
-static_assert(HasElements<ElementTile<uint32_t,32>>);
-static_assert(HasElements<ElementTile<int32_t,32>>);
-static_assert(HasElements<ElementTile<float,32>>);
+static_assert(!HasElements<ElementTile<uint32_t,32>>);
+static_assert(!HasElements<ElementTile<int32_t,32>>);
+static_assert(!HasElements<ElementTile<float,32>>);
 static_assert(!HasElements<ElementTile<uint32_t,128>>);
 static_assert(!HasElements<CubeTileM32<uint32_t,32,1>>);
 static_assert(!HasElements<VecTileM32<uint32_t,32,1>>);
@@ -100,7 +100,7 @@ static_assert(!HasElements<CubeTileN8<unsigned long,2,8>>);
 template<class T>
 void check_partition() {
   ElementTile<T,32> element_tile;
-  auto& element_view=TPARTELEMENT(element_tile);
+  auto& element_view=element_tile.data();
   auto& original_carrier=element_tile.data();
   static_assert(std::is_same_v<decltype(element_view),decltype(original_carrier)>);
   static_assert(std::is_same_v<
@@ -188,69 +188,21 @@ int main() {
   check_wide_integer_partition<int32_t>();
 
   ElementTile<uint32_t,32> unsigned_tile;
-  auto& unsigned_elements=TPARTELEMENT(unsigned_tile);
+  auto& unsigned_elements=unsigned_tile.data();
   unsigned_elements[0]=0x80000001u;
   assert(unsigned_elements[0]==0x80000001u);
 
   ElementTile<int32_t,32> signed_tile;
-  auto& signed_elements=TPARTELEMENT(signed_tile);
+  auto& signed_elements=signed_tile.data();
   signed_elements[0]=std::numeric_limits<int32_t>::min()+1;
   assert(std::bit_cast<uint32_t>(signed_elements[0])==0x80000001u);
 
   ElementTile<float,32> float_tile;
-  auto& float_elements=TPARTELEMENT(float_tile);
+  auto& float_elements=float_tile.data();
   float_elements[0]=std::bit_cast<float>(0x7fc12345u);
   assert(std::bit_cast<uint32_t>(float_elements[0])==0x7fc12345u);
 }
 ''', run=True)
-
-    def test_element_view_compiler_metadata(self):
-        header = (ROOT / 'include/common/pto_tile_region.hpp').read_text()
-        self.assertIn('#if defined(__clang__) && defined(__linx)', header)
-        markers = [
-            'pto.element.view:v1;dtype=u32;rows=32;cols=1;layout=cube_m32',
-            'pto.element.view:v1;dtype=s32;rows=32;cols=1;layout=cube_m32',
-            'pto.element.view:v1;dtype=f32;rows=32;cols=1;layout=cube_m32',
-            'pto.element.view:v1;dtype=u32;rows=32;cols=2;layout=cube_m32',
-            'pto.element.view:v1;dtype=s32;rows=32;cols=2;layout=cube_m32',
-            'pto.element.view:v1;dtype=f16;rows=32;cols=2;layout=cube_m32',
-            'pto.element.view:v1;dtype=u16;rows=32;cols=2;layout=cube_m32',
-        ]
-        for marker in markers:
-            self.assertIn(f'annotate("{marker}")', header)
-
-        compiler = shutil.which('clang++')
-        if compiler is None:
-            self.skipTest('clang++ is required for the AnnotateAttr AST check')
-        with tempfile.TemporaryDirectory(prefix='element-view-metadata-') as directory:
-            source = Path(directory) / 'metadata.cpp'
-            source.write_text(r'''
-#include <common/pto_tile.hpp>
-#include <common/pto_tile_region.hpp>
-void instantiate(pto::ElementTile<uint32_t,32>& tile) {
-  auto& elements=pto::TPARTELEMENT(tile);
-  (void)elements;
-}
-void instantiate(pto::ElementTile<int32_t,32>& tile) {
-  auto& elements=pto::TPARTELEMENT(tile);
-  (void)elements;
-}
-void instantiate(pto::ElementTile<float,32>& tile) {
-  auto& elements=pto::TPARTELEMENT(tile);
-  (void)elements;
-}
-''')
-            result = subprocess.run([
-                compiler, '-std=c++20', '-D__linx',
-                '-include', str(ROOT / 'test/linx_host_type_shim.hpp'),
-                '-I', str(ROOT / 'include'), '-Xclang', '-ast-dump',
-                '-fsyntax-only', str(source),
-            ], text=True, capture_output=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn('TPARTELEMENT', result.stdout)
-            self.assertIn('AnnotateAttr', result.stdout)
-            for marker in markers:
-                self.assertIn(f'"{marker}"', result.stdout)
 
     def test_native_pointer_transport_surface(self):
         compiler = os.environ.get('LINX_CXX')
@@ -336,7 +288,7 @@ template void transport_wide<int32_t>(const int32_t*,int32_t*);
 #include <common/pto_tileop.hpp>
 using namespace pto;
 template<class T> void typed_view(ElementTile<T,32>& tile) {
-  auto& elements=TPARTELEMENT(tile);
+  auto& elements=tile.data();
   elements[0]=elements[0];
 }
 template void typed_view<uint32_t>(ElementTile<uint32_t,32>&);

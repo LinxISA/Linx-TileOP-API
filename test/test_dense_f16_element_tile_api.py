@@ -118,7 +118,7 @@ void check_dense_parent() {
 template<class T>
 void check_part_view() {
   ElementTile<T,64> part;
-  auto& elements=TPARTELEMENT(part);
+  auto& elements=part.data();
   static_assert(std::is_same_v<
       std::remove_reference_t<decltype(elements[0])>,T>);
   assert(&elements==&part.data());

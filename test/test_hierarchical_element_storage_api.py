@@ -167,44 +167,6 @@ int main() {
             self.assertEqual(len(stores), 2)
             self.assertRegex(dumped.stdout, r"B\.ASSEMBLE")
 
-    def test_native_hierarchical_element_for(self):
-        compiler, common = self.native_common()
-        pragma_source = (
-            ROOT / "test/tileop_api/src/ElementHierarchicalPragmaAssembly.cpp"
-        )
-        self.assertEqual(pragma_source.read_text().count("#pragma pto element for"), 2)
-        with tempfile.TemporaryDirectory(
-            prefix="native-element-pragma-hierarchy-"
-        ) as directory:
-            pragma_ir = Path(directory) / "pragma-hierarchy.ll"
-            pragma_common = common + [
-                "-fno-vectorize", "-fno-slp-vectorize", "-mllvm",
-                "-linxv5-enable-generic-element=true",
-            ]
-            built = subprocess.run(
-                pragma_common + ["-S", "-emit-llvm", str(pragma_source),
-                                 "-o", str(pragma_ir)],
-                text=True, capture_output=True,
-            )
-            self.assertEqual(built.returncode, 0, built.stderr)
-            pragma_obj = Path(directory) / "pragma-hierarchy.o"
-            built = subprocess.run(
-                pragma_common + ["-c", str(pragma_source),
-                                 "-o", str(pragma_obj)],
-                text=True, capture_output=True,
-            )
-            self.assertEqual(built.returncode, 0, built.stderr)
-            self.assertGreater(pragma_obj.stat().st_size, 0)
-            dumped = subprocess.run(
-                [str(Path(compiler).parent / "llvm-objdump"), "-d",
-                 "--disassembler-options=no-tile-macros", str(pragma_obj)],
-                text=True, capture_output=True,
-            )
-            self.assertEqual(dumped.returncode, 0, dumped.stderr)
-            stores = re.findall(r"BSTART(?:\.TLSU\s+|\.)TSTORE\b", dumped.stdout)
-            self.assertEqual(len(stores), 2)
-            self.assertRegex(dumped.stdout, r"B\.ASSEMBLE")
-
 
 if __name__ == "__main__":
     unittest.main()

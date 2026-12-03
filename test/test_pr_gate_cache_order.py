@@ -35,18 +35,6 @@ class PRGateCacheOrderTest(unittest.TestCase):
         self.assertNotIn("  automerge:", workflow)
         self.assertNotIn("pull-requests: write", workflow)
 
-    def test_element_objects_enable_generic_lowering_only(self):
-        compile_all = (ROOT / "test/tileop_api/compile.all").read_text(
-            encoding="utf-8"
-        )
-        self.assertIn('if [[ "$testcase" == Element* ]]', compile_all)
-        self.assertIn("-linxv5-enable-generic-element=true", compile_all)
-        self.assertNotIn(
-            'CC_OPTS="${CC_OPTS:-} -resource-dir $RESOURCE_OVERLAY '
-            '-mllvm -linxv5-enable-generic-element=true"',
-            compile_all,
-        )
-
     def test_candidate_overlay_happens_after_clean_cache_save(self):
         workflow = SHARED_ACTION.read_text(encoding="utf-8")
         workflow = "\n".join("  " + line for line in workflow.splitlines())

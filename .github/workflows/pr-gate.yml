@@ -29,7 +29,7 @@ jobs:
       LLVM_REPO: https://github.com/LinxISA/llvm-project.git
       LLVM_REF: "0.59"
       # Paired LinxISA/llvm-project#187 revision for the carrier regressions.
-      LLVM_PIN: b6c22f4338cb8bf23fd8ceeb43941638d401345d
+      LLVM_PIN: c54ae4c6adeeac7be625d2d2de0fb620a0ce76ce
       MUSL_PIN: 798f0fb819154d1484113a3c8011655ca7c26754
       LINUX_PIN: 12342453fa8c0bbcd30493c45eca14ecae852931
       JEMALLOC_PIN: 4495309cd11cae1a0a2d008c65acd9c410076f06

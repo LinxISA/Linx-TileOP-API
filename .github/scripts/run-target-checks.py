@@ -19,7 +19,9 @@ SUITES = (
     'test_llvm138_narrow_tcmp', 'test_tcvt_select_regressions',
     'test_tcvt_assembly_carrier', 'test_predicate_adapters',
     'test_toolchain24_cube_layout', 'test_local_m32_tload_assembly',
-    'test_shared_nd_to_cube', 'test_static_matmul_shapes',
+    'test_shared_nd_to_cube', 'test_element_regions_removed',
+    'test_tile_array_participant_mask',
+    'test_static_matmul_shapes',
 )
 
 

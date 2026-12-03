@@ -16,7 +16,7 @@ FIXTURE = ROOT / "test/tileop_api/src/TileArrayParticipantMask.cpp"
 
 class TileArrayParticipantMaskTest(unittest.TestCase):
     def host_compile(self, declaration, accepts):
-        compiler = os.environ.get("CXX") or shutil.which("c++")
+        compiler = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("c++")
         self.assertIsNotNone(compiler)
         with tempfile.TemporaryDirectory(prefix="tile-array-mask-host-") as work:
             source = Path(work) / "contract.cpp"
@@ -66,15 +66,19 @@ class TileArrayParticipantMaskTest(unittest.TestCase):
     def native_common(self):
         compiler = os.environ.get("LINX_CXX")
         resource = os.environ.get("LINX_RESOURCE_DIR")
+        if compiler and not resource:
+            resource = subprocess.check_output(
+                [compiler, "-print-resource-dir"], text=True
+            ).strip()
         sysroot = os.environ.get("LINX_SYSROOT")
         if not (compiler and resource and sysroot):
-            self.skipTest("set LINX_CXX/LINX_RESOURCE_DIR/LINX_SYSROOT")
+            self.skipTest("set LINX_CXX/LINX_SYSROOT (optional LINX_RESOURCE_DIR)")
         return compiler, [
             compiler, "-std=c++20", "--target=linx64v5-unknown-linux-musl",
             "-D__linx", "-mlxbc", "-fenable-matrix", "-O2", "-mno-relax",
             "-fno-function-sections", "-mllvm",
             "-enable-all-vector-as-tilereg=true", "-resource-dir=" + resource,
-            "-mllvm", "-linxv5-enable-generic-element=true",
+
             "-fno-vectorize", "-fno-slp-vectorize", "-Werror=unknown-pragmas",
             "--sysroot=" + sysroot, "-I", str(ROOT / "include"),
         ]
@@ -94,7 +98,10 @@ class TileArrayParticipantMaskTest(unittest.TestCase):
             pe0 = pe0[:pe0.index("define dso_local void @assemble_default")]
             self.assertIn("B.ASSEMBLE", pe0)
             self.assertIn("== 8\\0A", pe0)
-            self.assertRegex(pe0, r"i1 false, i32 8, i32 29")
+            default = text[text.index("define dso_local void @assemble_default"):]
+            self.assertIn("BSTART.TEPL 40,", default)
+            self.assertNotIn("pto.pe_domain", text)
+            self.assertNotIn("llvm.linx.experimental.ew.", text)
 
             obj = work / "mask.o"
             result = subprocess.run(
@@ -140,8 +147,7 @@ class TileArrayParticipantMaskTest(unittest.TestCase):
             transport = work / "transport.o"
             roundtrip = work / "roundtrip.o"
             # Check round-trip encoding for the explicit transport pipeline.
-            # The independent element-for probe above also emits legacy
-            # arithmetic pseudos whose text parser is outside this contract.
+            # Isolate transport parity from the independent TXORS probe.
             transport_common = common + ["-DPTO_TEST_MASK_TRANSPORT_ONLY"]
             result = subprocess.run(
                 transport_common + ["-c", str(FIXTURE), "-o", str(transport)],
