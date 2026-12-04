@@ -37,7 +37,6 @@ class CubeLayoutTest(unittest.TestCase):
                             "llvm-objdump"), "-d",
                         "--disassembler-options=no-tile-macros", str(obj),
                     ], text=True)
-                    expected = "CUBE_M16" if rows == 16 else "CUBE_M32"
                     bundles = re.findall(
                         r'BSTART\.TEPL\s+(TCMP|TCMPS|TSEL)\b'
                         r'([^\n]*\n(?:(?![^\n]*BSTART)[^\n]*\n)*)', text)
@@ -46,19 +45,19 @@ class CubeLayoutTest(unittest.TestCase):
                         ['TCMP', 'TSEL', 'TCMPS', 'TSEL'], text)
                     for op, bundle in bundles:
                         attributes = re.findall(r'B\.DATR[^\n]*', bundle)
-                        self.assertEqual(len(attributes), 1, bundle)
                         if op == 'TSEL':
-                            self.assertIn(expected + '.normal, Null',
-                                          attributes[0], bundle)
-                        else:
-                            # TCMP/TCMPS inherit the CUBE source descriptor;
-                            # their attribute record uses NORM and the exact
-                            # comparison mode (EQ may be omitted as default).
-                            match = re.fullmatch(
-                                r'B\.DATR\s+NORM\.normal, Zero(?:, (EQ|NE|LT|LE|GT|GE))?\s*',
-                                attributes[0])
-                            self.assertIsNotNone(match, bundle)
-                            self.assertEqual(match[1] or 'EQ', mode, bundle)
+                            # TSEL infers layout from the numeric sources and
+                            # uses Null padding with no attribute record.
+                            self.assertEqual(attributes, [], f'{op}{bundle}')
+                            continue
+                        # TCMP/TCMPS inherit the CUBE source descriptor.
+                        # The disassembler may omit EQ as the default mode.
+                        self.assertEqual(len(attributes), 1, f'{op}{bundle}')
+                        match = re.fullmatch(
+                            r'B\.DATR\s+NORM\.normal, Zero(?:, (EQ|NE|LT|LE|GT|GE))?\s*',
+                            attributes[0])
+                        self.assertIsNotNone(match, f'{op}{bundle}')
+                        self.assertEqual(match[1] or 'EQ', mode, f'{op}{bundle}')
 
 
 if __name__ == "__main__":
