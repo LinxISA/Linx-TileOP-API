@@ -19,8 +19,12 @@ runs:
     - name: Install host build tools
       shell: bash
       run: |
-        sudo apt-get update
-        sudo apt-get install -y --no-install-recommends \
+        # These packages come from Ubuntu. Runner-added repositories can fail
+        # before the component sources or compiler are reached.
+        ubuntu_sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources
+                        -o Dir::Etc::sourceparts=-)
+        sudo apt-get "${ubuntu_sources[@]}" update
+        sudo apt-get "${ubuntu_sources[@]}" install -y --no-install-recommends \
           git make cmake ninja-build gcc g++ python3 autoconf m4 \
           pkg-config ccache rsync
     - name: Set up Python

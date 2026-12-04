@@ -1386,7 +1386,19 @@ public:
     return ColMaskInternal;
   }
 
-  void assignData(TileDType data) { data_ = data; }
+  __attribute__((always_inline)) void assignData(const TileDType &data) {
+#ifdef __linx
+    if constexpr (std::is_array_v<TileRegisterType>) {
+      // The host shim stores the register in a C++ array.
+      data_ = data;
+    } else {
+      // Preserve the native Tile register value through assignment.
+      this->data() = data.Register;
+    }
+#else
+    data_ = data;
+#endif
+  }
 
   TileDType data_;
 };
