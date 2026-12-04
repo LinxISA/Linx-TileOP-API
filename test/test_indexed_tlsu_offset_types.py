@@ -9,7 +9,8 @@ class IndexedTLSUOffsetTypes(unittest.TestCase):
     setUpClass = classmethod(native.LLVM138NarrowTCMPTest.setUpClass.__func__)
     compile = native.LLVM138NarrowTCMPTest.compile
 
-    def source(self, dtype, operation, bounded, *, view_dtypes=(), element=False):
+    def source(self, dtype, operation, bounded, *, view_dtypes=(), element=False,
+               elements=128):
         args = {
             'MGATHER': 'data, gm, offsets',
             'MSCATTER': 'gm, data, offsets',
@@ -18,8 +19,8 @@ class IndexedTLSUOffsetTypes(unittest.TestCase):
         }[operation]
         if bounded:
             args += ', IndexedByteRange{0, 4096}'
-        offset_type = (f'ElementTile<{dtype}, 128>' if element else
-                       f'Tile<Location::Vec, {dtype}, 1, 128, BLayout::RowMajor>')
+        offset_type = (f'ElementTile<{dtype}, {elements}>' if element else
+                       f'Tile<Location::Vec, {dtype}, 1, {elements}, BLayout::RowMajor>')
         offset_parameter = 'backing_offsets' if view_dtypes else 'offsets'
         parameter = offset_parameter
         views = []
@@ -30,10 +31,10 @@ class IndexedTLSUOffsetTypes(unittest.TestCase):
         view_source = '\n'.join(views)
         return f'''#include <common/pto_tileop.hpp>
 using namespace pto;
-using Data = Tile<Location::Vec, float, 1, 128, BLayout::RowMajor>;
+using Data = Tile<Location::Vec, float, 1, {elements}, BLayout::RowMajor>;
 using Offset = {offset_type};
-using Mask = Tile<Location::Vec, uint8_t, 1, 128, BLayout::RowMajor>;
-using GM = global_tensor<float, RowMajor<1, 128>>;
+using Mask = Tile<Location::Vec, uint8_t, 1, {elements}, BLayout::RowMajor>;
+using GM = global_tensor<float, RowMajor<1, {elements}>>;
 void check(Data &data, Offset &{offset_parameter}, Mask &mask, GM &gm) {{
 {view_source}
   {operation}({args});
@@ -68,6 +69,7 @@ void check(Data &data, Offset &{offset_parameter}, Mask &mask, GM &gm) {{
         for dtype, views in (
                 ('int32_t', ('uint32_t',)),
                 ('uint32_t', ('int32_t', 'uint32_t')),
+                ('uint32_t', ('float', 'uint32_t')),
                 ('int64_t', ('uint64_t',)),
                 ('uint64_t', ('int64_t', 'uint64_t'))):
             for element in (False, True):
@@ -93,13 +95,16 @@ void check(Data &data, Offset &{offset_parameter}, Mask &mask, GM &gm) {{
         self.assertEqual(len(diagnostics), 8, result.stdout)
 
     def test_reject_floating_offset_carrier_views(self):
-        # The view advertises an integer dtype but data() still binds the FP32
-        # ElementTile register. Check nested views too, so looking through only
-        # one Source::DType cannot accidentally admit a floating carrier.
-        for views in (('uint32_t',), ('uint32_t', 'int32_t')):
-            with self.subTest(views=views):
-                self.assert_rejected_overloads(
-                    'float', view_dtypes=views, element=True)
+        # Plain Tile<float> has a generic U32 C++ carrier, but its producer
+        # descriptor is FP32. ElementTile<float> has a typed FP32 carrier.
+        # Cover the original 1x32 plain Tile repro and the existing 128-lane
+        # fixtures, including nested views of both profiles.
+        for element, elements in ((False, 32), (False, 128), (True, 128)):
+            for views in (('uint32_t',), ('uint32_t', 'int32_t')):
+                with self.subTest(element=element, elements=elements, views=views):
+                    self.assert_rejected_overloads(
+                        'float', view_dtypes=views, element=element,
+                        elements=elements)
 
     def test_reject_floating_offset_views_of_integer_carriers(self):
         # Carrier validation must supplement, rather than replace, view dtype
