@@ -68,7 +68,6 @@ void bounded(V &v, I &ix, global_tensor<uint32_t, RowMajor<32, 4>> &gm,
              int64_t min, int64_t max) {
   auto active = predicate::compare_scalar<CmpMode::GE>(v, uint32_t(1));
   predicate::scatter(gm, ix, v, active, IndexedByteRange{min, max});
-  predicate::atomic_add(gm, ix, v, active, IndexedByteRange{min, max});
 }
 ''')
         obj = self.directory / 'predicate-range.o'
@@ -98,13 +97,12 @@ void bounded(V &v, I &ix, global_tensor<uint32_t, RowMajor<32, 4>> &gm,
         folded = subprocess.check_output([
             str(Path(self.compiler).parent / 'llvm-objdump'), '-d',
             '--no-show-raw-insn', str(indexed_obj)], text=True)
-        self.assertIn('MSCATTER_ADD', folded)
+        self.assertIn('MSCATTER_MASK', folded)
         self.assertNotIn('ExecMaskPresent', folded)
-        for operation in ('MSCATTER.MASK', 'MSCATTER.ADD'):
-            match = re.search(r'BSTART\.' + re.escape(operation) + r'\s+.*?(?=BSTART|$)', text, re.S)
-            self.assertIsNotNone(match, text)
-            self.assertEqual(match.group().count('B.IOR'), 1)
-            self.assertNotIn('ExecMaskPresent', match.group())
+        match = re.search(r'BSTART\.MSCATTER\.MASK\s+.*?(?=BSTART|$)', text, re.S)
+        self.assertIsNotNone(match, text)
+        self.assertEqual(match.group().count('B.IOR'), 1)
+        self.assertNotIn('ExecMaskPresent', match.group())
 
 
 if __name__ == '__main__':

@@ -142,6 +142,12 @@ runs:
         set -euo pipefail
         test "$(cat "$TOOLCHAIN_INSTALL_DIR/llvm-revision")" = '${{ steps.llvm-source.outputs.sha }}'
         test "$(cat "$TOOLCHAIN_INSTALL_DIR/musl-revision")" = '${{ steps.llvm-source.outputs.musl }}'
+        for tool in clang clang++ llvm-mc llvm-objdump llvm-objcopy; do
+          if [ ! -x "$TOOLCHAIN_INSTALL_DIR/bin/$tool" ]; then
+            echo "Required gate tool is missing or not executable: $tool" >&2
+            exit 1
+          fi
+        done
         if [ "${TOOLCHAIN_PROFILE:-full}" = compile-runtime ]; then
           "$TOOLCHAIN_INSTALL_DIR/bin/clang" --target=linx64v5-unknown-linux-musl \
             -mlinx-runtime-intra-abi -fsyntax-only -x c /dev/null

@@ -28,7 +28,8 @@ MGATHER_CAS(old_values, base, byte_offsets, expected, replacement,
 MSCATTER_POPC(base, byte_offsets, validCol, bytes, validRow);
 ```
 
-`predicate::scatter` 和 `predicate::atomic_add` 也支持最后追加范围参数；
+`predicate::scatter` 也支持最后追加范围参数；旧实验性 `predicate::atomic_add`
+及其 range 重载已退役。带 ExecutionMask 的原子加接口见 #353。
 其已有 dtype、静态有效区域和 CUBE_M32 限制继续适用。
 
 无标志 `B.IOR [Base, zero, zero], []` 表示没有范围。
@@ -67,8 +68,7 @@ PredicateTile IOT；原子操作也有对应宏形式。默认反汇编会保留
 PE mask 为零时不读取边界。API 不在主机侧增加统一 preflight 或 trap；
 这些执行语义由支持该 ISA 扩展的目标实现负责。
 
-验证覆盖汇编/反汇编往返、显式零范围、64 位负/大边界、builtin 类型检查、
-IR lowering 和 23 个 C++ wrapper 的对象生成；不将编译测试视作硬件执行验证。
+验证覆盖汇编/反汇编往返、显式零范围、64 位负/大边界、23 个 C++ wrapper 的 IR 和对象生成；不将编译测试视作硬件执行验证。
 
 当前编译验证使用 `-O2` 生成 C++ wrapper 对象，并检查 `-O0` IR。
 现有 Local Tile wrapper 在 `-O0` 对象生成时存在栈帧处理崩溃，旧无范围

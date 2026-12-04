@@ -41,7 +41,7 @@ rollback、definedness 或 memory-order 语义。
 | `TCI`/`TCI_2D` | JCORE；S16/U16/S32/U32/S64/U64；RowMajor 或已有 CUBE 专用入口 | M16 b64 仍拒绝；CUBE API 的 location/静态有效区限制保持生效 |
 | `predicate::compare_scalar` | Local VEC M16/M32，静态有效区，FP32/S32/U32 | 私有 PredicateCell carrier；不接受任意 Numeric U8 |
 | Predicate 逻辑、select、subview、concatenate | M16/M32；逻辑结果为 U8-basis PredicateCell；混合 Numeric 的结果为 Numeric U8；select payload 为 FP32/S32/U32 | CELL 对齐 view；拼接仅闭合的两个完整 writer；具体容量限制见 predicate-adapters |
-| Predicate scatter/atomic_add | 仅 M32；FP32/S32/U32 values，S64/U64 byte offsets；相同静态有效区 | atomic_add 需要 `ew_mscatter_add_predicate` builtin；生产与消费在优化、内联区域内 |
+| Predicate scatter | 仅 M32；FP32/S32/U32 values，S64/U64 byte offsets；相同静态有效区 | 生产与消费在优化、内联区域内；实验性 atomic_add 已退役，统一 ExecutionMask 接口见 #353 |
 | `TSTORE_ATOMIC_*` | Local RowMajor/M16/M32；8 种 reduction 各自限定 dtype | 不支持 CUBE_N8；Shared、mask、dtype 以实际重载约束为准；无新 TileOp/function |
 | CUBE→Shared ND / Shared ND→CUBE | M16/M32；精确容量与物理列约束；显式连续整行 Shared ND subview | Shared parent 完整发布；不作数值转换；LLVM 必须支持相应 Layout |
 | `LocalCubeAssembly` | 静态 M32 writer、顺序 INIT/MIDDLE/LAST、闭合后可读取 | 1..16 writers，具体容量限制见 b-subview-b-assemble；需要 LLVM Shared handle identity 修复 |
