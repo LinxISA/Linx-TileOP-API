@@ -361,10 +361,11 @@ descriptor；后续逐元素操作必须传递与该来源一致的运行时物�
 `U8` 可通过 `High=true` 选择高半 carrier。valid shape 必须满足一个 GPR
 carrier 的字段容量，跨多个 GPR 的结果需要由调用者拆分 source view 或分组处理。
 
-## 6.3 TCMP/TSEL partial-column shape
+## 6.4 TCMP/TSEL partial-column shape
 
-`TCMP`、Tile 输出 `TCMPS` 及 `TSEL` 显式发射 CUBE_M16/M32 的 `B.DATR.Layout`；
-比较同时保留 `CmpMode`。NORM 仍使用默认布局，不需要新增调用参数。
+`TCMP` 和 `TCMPS` 从比较源推导布局，`B.DATR` 的 Layout 字段保持为零，
+并编码 `CmpMode`。`TSEL` 从两个数值源的描述符推导布局。当前 `TSEL`
+包装器省略 `B.DATR`，padding 取默认值 `Null`。
 CUBE 比较输出是 PredicateCell，不是普通 Numeric U8。两个 PredicateCell 的
 U8 `TAND/TOR/TXOR` 结果使用 U8 basis；与 Numeric U8 混合时结果为 Numeric U8，
 前提是布局与有效形状匹配。循环携带的 COPY 也必须保留这个区分。

@@ -102,33 +102,33 @@ __attribute__((always_inline)) inline void publish_shape(D &d, const T &t) {
     d.SetValidShape(t);
 }
 
-#define PTO_SELECT_DATR \
-  ".if %c[Layout] == 31\nB.DATR NORM, Null\n" \
-  ".elseif %c[Layout] == 29\nB.DATR NORM, Null\n.endif\n"
+// TSEL inherits the numeric sources' layout. Layout is not an applicable
+// B.DATR field, including for CUBE sources; omission retains Null padding.
+#define PTO_SELECT_LAYOUT ""
 
 // Keep constant dimensions immediate and runtime dimensions in GPRs.
 #define PTO_SELECT_EMIT(BINDINGS, ...) \
   do { \
     if constexpr (T::ValidCol > 0 && T::ValidRow > 0) { \
-      asm volatile("BSTART.TEPL TSEL, %D[Type]\n" PTO_SELECT_DATR \
+      asm volatile("BSTART.TEPL TSEL, %D[Type]\n" PTO_SELECT_LAYOUT \
           "B.DIM zero, %c[Columns], ->LB0\nB.DIM zero, %c[Rows], ->LB1\n" \
           "B.DIM zero, %c[PhysicalColumns], ->LB2\n" BINDINGS \
           : [Result] "=Tr"(dst.data()) \
           : [Columns] "i"(T::ValidCol), [Rows] "i"(T::ValidRow), __VA_ARGS__); \
     } else if constexpr (T::ValidCol > 0) { \
-      asm volatile("BSTART.TEPL TSEL, %D[Type]\n" PTO_SELECT_DATR \
+      asm volatile("BSTART.TEPL TSEL, %D[Type]\n" PTO_SELECT_LAYOUT \
           "B.DIM zero, %c[Columns], ->LB0\nB.DIM %[Rows], 0, ->LB1\n" \
           "B.DIM zero, %c[PhysicalColumns], ->LB2\n" BINDINGS \
           : [Result] "=Tr"(dst.data()) \
           : [Columns] "i"(T::ValidCol), [Rows] "r"(when_true.GetValidRow()), __VA_ARGS__); \
     } else if constexpr (T::ValidRow > 0) { \
-      asm volatile("BSTART.TEPL TSEL, %D[Type]\n" PTO_SELECT_DATR \
+      asm volatile("BSTART.TEPL TSEL, %D[Type]\n" PTO_SELECT_LAYOUT \
           "B.DIM %[Columns], 0, ->LB0\nB.DIM zero, %c[Rows], ->LB1\n" \
           "B.DIM zero, %c[PhysicalColumns], ->LB2\n" BINDINGS \
           : [Result] "=Tr"(dst.data()) \
           : [Columns] "r"(when_true.GetValidCol()), [Rows] "i"(T::ValidRow), __VA_ARGS__); \
     } else { \
-      asm volatile("BSTART.TEPL TSEL, %D[Type]\n" PTO_SELECT_DATR \
+      asm volatile("BSTART.TEPL TSEL, %D[Type]\n" PTO_SELECT_LAYOUT \
           "B.DIM %[Columns], 0, ->LB0\nB.DIM %[Rows], 0, ->LB1\n" \
           "B.DIM zero, %c[PhysicalColumns], ->LB2\n" BINDINGS \
           : [Result] "=Tr"(dst.data()) \
@@ -185,6 +185,6 @@ emit_gpr(D &dst, uint64_t low, uint64_t high, const T &when_true, const F &when_
 
 #undef PTO_SELECT_INPUTS
 #undef PTO_SELECT_EMIT
-#undef PTO_SELECT_DATR
+#undef PTO_SELECT_LAYOUT
 }
 #endif

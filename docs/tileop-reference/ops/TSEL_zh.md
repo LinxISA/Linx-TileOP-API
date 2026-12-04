@@ -122,11 +122,13 @@ void select_values(GM &out, GM &left_mem, GM &right_mem) {
 
 ## Bundle 对照
 
+TSEL 从两个数值源的描述符推导布局。B.DATR.Layout 字段保持为零。
+当前包装器省略 B.DATR，padding 取默认值 Null。
+
 Tile predicate / PredicateCell：
 
 ```asm
 BSTART.TEPL TSEL, DataType
-B.DATR CUBE_M16/CUBE_M32, Null  ; CUBE 形式；RowMajor 省略
 B.DIM ValidCol ->LB0
 B.DIM ValidRow ->LB1
 B.DIM PhysicalCol ->LB2
@@ -138,7 +140,6 @@ GPR mask：
 
 ```asm
 BSTART.TEPL TSEL, DataType
-B.DATR CUBE_M16/CUBE_M32, Null
 B.DIM ValidCol ->LB0
 B.DIM ValidRow ->LB1
 B.DIM PhysicalCol ->LB2

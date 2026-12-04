@@ -14,7 +14,7 @@ class Contracts(unittest.TestCase):
         path.write_text('#include <common/pto_tileop.hpp>\nusing namespace pto;\n' + text)
         return self.compile(*flags, str(path))
 
-    def test_select_cube_layout_zero_and_null_padding(self):
+    def test_select_cube_inherits_layout_and_default_null_padding(self):
         text = ''
         for layout, rows, columns in [('CubeM16',16,4),('CubeM32',32,2)]:
             for vr in [rows,-1]:
@@ -29,8 +29,9 @@ extern "C" void select_{name}(T_{name}&d, T_{name}&a,T_{name}&b,P_{name}&p) {{ T
         blocks=re.findall(r'BSTART\.TEPL\s+TSEL,.*?(?=BSTART|#NO_APP)',result.stdout,re.S)
         self.assertEqual(len(blocks),4,result.stdout)
         for block in blocks:
-            self.assertNotRegex(block,r'B\.DATR\s+CUBE_M')
-            self.assertRegex(block,r'B\.DATR\s+NORM(?:\.normal)?,.*Null')
+            # TSEL inherits the numeric sources' layout. Omitted B.DATR
+            # retains Null padding for static and dynamic CUBE shapes.
+            self.assertNotRegex(block, r'B\.DATR\b')
 
     def test_memory_indices_reject_u16_but_tile_indices_accept_it(self):
         for ranged in [False,True]:
