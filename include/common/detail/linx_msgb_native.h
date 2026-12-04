@@ -70,6 +70,11 @@ static inline void linx_msgb_io_send(uint64_t control)
     __asm__ volatile (LINX_MSGB_SYS("BSE %0") : : "r"(control) : "memory");
 }
 
+static inline void linx_msgb_io_wait_event(void)
+{
+    __asm__ volatile (LINX_MSGB_SYS("BWE zero") : : : "memory");
+}
+
 static inline void linx_msgb_io_stage(unsigned index, uint64_t value)
 {
     if (index >= 10) __builtin_trap();

@@ -139,4 +139,9 @@ static inline linx_msgb_result linx_msgb_release(linx_msgb_claim claim)
     return linx_msgb_detail_result(linx_msgb_io_read(LINX_MSGB_RXSTATE));
 }
 
+static inline void linx_msgb_wait_event(void)
+{
+    linx_msgb_io_wait_event();
+}
+
 #endif

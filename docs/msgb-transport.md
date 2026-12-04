@@ -3,7 +3,7 @@
 Include `<common/linx_msgb.h>` in a Linx64 V5 C or C++ kernel whose runtime
 has enabled the MSGB profile for the current Core, PE, hardware thread, ACR
 and invocation.
-The draft [PTO-SPEC #426](https://github.com/PTO-ISA/pto-spec/pull/426) owns the
+[PTO-SPEC #426](https://github.com/PTO-ISA/pto-spec/pull/426) owns the
 MSGB register and transport behavior.
 ACR0 owns bank selection, domain assignment and enablement. The runtime must
 serialize callers, including callbacks and interrupt handlers using the same
@@ -38,27 +38,69 @@ linx_msgb_result poll(WorkRequest &request)
 {
     return pto::PTORecvMessage(request);
 }
+
+linx_msgb_result wait_for(WorkRequest &request)
+{
+    return pto::PTORecvMessageWait(request); // default MsgWaitPolicy::WaitEvent
+}
 ```
 
-Send makes one admission attempt. Receive makes one claim attempt, reads the
-snapshot, checks its word count, acknowledges the exact claim, and releases
-it before updating the caller's object. EMPTY or BUSY leaves the object as it
-was. If the word count differs, receive releases the claim without ACK and
-returns BAD_COMMAND on successful release. The matching reader can then claim
-the same queue head. If ACK or RELEASE fails, the operation returns that
-status. Use the register-level recovery API below for a retained snapshot.
+`PTOSendMessage` and `PTORecvMessage` make one nonblocking attempt so callers
+can overlap computation with transport probing. `PTORecvMessage` claims a
+snapshot, checks its word count (and optional pre-ACK `kMsgTag` or predicate
+overload `PTORecvMessage(payload, pred)`), acknowledges the exact claim, and
+releases it before updating the caller's object. `EMPTY` or `BUSY` leaves the
+object untouched. If the word count, `kMsgTag`, or `pred(candidate)` check does
+not match, receive releases the claim without `ACK` and returns `BAD_COMMAND`
+on successful release so the matching reader can claim the same queue head.
+
+Under #426, releasing the final unacknowledged claim token (`2^48 - 1`) returns
+`EXHAUSTED` and retains the snapshot instead of clearing it. When a subsequent
+`PTORecvMessage` sees `BUSY`, it checks `linx_msgb_read_claim` on that slow
+path: an unacknowledged final-sequence snapshot is still rejected with
+`EXHAUSTED` for non-matching readers, and is automatically `ACK`ed, released,
+and delivered as `OK` once a matching reader arrives. Any other retained
+snapshot (such as after an `ACK` or `RELEASE` fault) returns `BUSY`; recover or
+drain it via `linx_msgb_read_claim` → inspect by real wire format →
+`linx_msgb_ack` → `linx_msgb_release`.
+
+To wait until a message arrives, call `pto::PTORecvMessageWait(payload, policy)`
+or `pto::PTORecvMessageWait(payload, pred, policy)`. With
+`pto::MsgWaitPolicy::WaitEvent` (default), each `EMPTY` attempt issues
+`BWE zero` in a `SYS` block (`linx_msgb_wait_event()`) before re-claiming;
+platforms with MSGB wakeup support can park the hardware thread until a message
+is queued (without losing wakeups if a message arrives before `BWE`), and
+spurious returns safely loop back to write `CLAIM=1` again. Pass
+`pto::MsgWaitPolicy::Spin` for tight active polling (which still re-writes
+`CLAIM=1` every iteration because `MSGBRXSTATE` records the previous claim
+result). `pto::PTOSendMessageWait(dst, payload)` spins across `BUSY`
+backpressure without issuing `BWE`, since `BWE` observes the local receive
+queue rather than remote transmit space.
 
 The wire format is the object's native byte representation rounded up to a
 whole number of 64-bit words. Send zero-fills the unused **trailing word
 bytes**. Internal struct padding is part of the copied representation. Use
 fixed-width fields and explicit initialized reserved bytes for shared wire
 layouts. Both endpoints must agree on layout, byte order and valid field
-values. MSGB carries only the word count, so different types that occupy the
-same number of words cannot be distinguished. Use a shared tag field when
-multiplexing message kinds. Addresses, references and process-local handles
-require an application-defined meaning at the receiver. The receive argument
-must be a writable complete object of the agreed type, with writable payload
-fields.
+values. MSGB hardware carries only the word count, so checking a tag after an
+untagged `PTORecvMessage<T>` returns `OK` cannot leave a same-word-count message
+for another reader. When multiplexing message kinds on one bank, choose one of:
+
+- Bind `static constexpr ... kMsgTag` on each struct with a matching `tag`
+  field and check `pto::VerifyMessageTags<Ts...>()` at compile time (which
+  verifies compatible `tag` offset/width and distinct wire values across
+  same-word-count types); `PTOSendMessage` validates `payload.tag` before
+  staging and `PTORecvMessage` checks `tag` before `ACK`, releasing mismatches
+  with `BAD_COMMAND`.
+- Pass a predicate to `pto::PTORecvMessage(payload, pred)` (or
+  `PTORecvMessageWait(payload, pred, policy)`) to inspect candidate fields
+  before `ACK`, receive into one shared tagged wire envelope before dispatching,
+  or use `linx_msgb_try_claim` to inspect `count` and words before
+  `linx_msgb_ack`.
+
+Addresses, references and process-local handles require an application-defined
+meaning at the receiver. The receive argument must be a writable complete
+object of the agreed type, with writable payload fields.
 
 ## Word-level operations and recovery
 
@@ -66,9 +108,10 @@ fields.
 | --- | --- |
 | `linx_msgb_try_send(dst, words, count, &id)` | Stages 0–10 words and issues BSE once. On OK or DUPLICATE, returns the admitted 128-bit transport ID. Other results leave `id` untouched. A null `words` pointer is permitted for count zero. |
 | `linx_msgb_try_claim(&message)` | Writes CLAIM=1. On OK copies the identity, destination, bank-scoped claim handle and every valid word of the stable snapshot. EMPTY or BUSY leaves the output untouched. Only `words[0..count)` contain received data. |
-| `linx_msgb_read_claim(&message)` | Recovers the currently owned snapshot in the same bank and invocation, including an ACKED snapshot. Requires exclusive ownership of that bank. |
+| `linx_msgb_read_claim(&message)` | Recovers the currently owned snapshot in the same bank and invocation, including an ACKED or final-token retained snapshot. Requires exclusive ownership of that bank. |
 | `linx_msgb_ack(message.claim)` | Checks the endpoint, writes the full claim token and reads the ACK result and token echo. A successful ACK consumes the queued message and retains its snapshot. |
-| `linx_msgb_release(message.claim)` | Releases the exact snapshot. Before ACK, the message stays queued and the next claim receives a fresh token. After ACK, this frees the retained snapshot. |
+| `linx_msgb_release(message.claim)` | Releases the exact snapshot. Before ACK, the message stays queued and the next claim receives a fresh token (except token `2^48 - 1`, which returns `EXHAUSTED` and retains the snapshot). After ACK, this frees the retained snapshot. |
+| `linx_msgb_wait_event()` | Executes `BWE zero` in a sequential `SYS` block and restores `STD`. Re-issue `linx_msgb_try_claim` after waking; only `OK` proves message delivery. |
 
 For example, a receiver can copy a message for local processing and recover
 a snapshot retained across an interruption. The runtime must determine whether

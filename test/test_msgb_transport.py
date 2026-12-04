@@ -31,9 +31,22 @@ class MessageBufferTransportTest(unittest.TestCase):
 
     def test_rejected_message_types(self):
         compiler = os.environ.get("CXX") or "c++"
+        single_mode = {
+            "BAD_CONST_RECV": ("TEST_RECV",),
+            "BAD_VOLATILE_RECV": ("TEST_RECV",),
+            "BAD_RECV_POLICY_ON_TRY": ("TEST_RECV",),
+            "BAD_VERIFY_UNBOUND_TAG": ("TEST_SEND",),
+            "BAD_VERIFY_DUPLICATE_TAG": ("TEST_SEND",),
+            "BAD_VERIFY_TAG_OFFSET": ("TEST_SEND",),
+            "BAD_VERIFY_TAG_WIDTH": ("TEST_SEND",),
+        }
         for invalid in ("BAD_NONTRIVIAL", "BAD_OVERSIZE", "BAD_SCALAR",
-                        "BAD_CONST_RECV", "BAD_VOLATILE_RECV"):
-            modes = ("TEST_RECV",) if invalid.endswith("_RECV") else ("TEST_SEND", "TEST_RECV")
+                        "BAD_CONST_RECV", "BAD_VOLATILE_RECV",
+                        "BAD_TAG_NO_MEMBER", "BAD_TAG_TYPE_MISMATCH", "BAD_TAG_BOOL",
+                        "BAD_RECV_POLICY_ON_TRY",
+                        "BAD_VERIFY_UNBOUND_TAG", "BAD_VERIFY_DUPLICATE_TAG",
+                        "BAD_VERIFY_TAG_OFFSET", "BAD_VERIFY_TAG_WIDTH"):
+            modes = single_mode.get(invalid, ("TEST_SEND", "TEST_RECV"))
             for mode in modes:
                 with self.subTest(invalid=invalid, mode=mode):
                     result = subprocess.run([

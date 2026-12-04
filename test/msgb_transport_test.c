@@ -8,7 +8,7 @@ enum {
     DATA1 = 0x831, CLAIM = 0x83b, STATE = 0x83c, TOKEN = 0x83d,
     RX_HI = 0x83e, RX_LO = 0x83f, CONTROL = 0x840, RELEASE = 0x841,
     ACK = 0x842, ACK_STAT = 0x843, ACK_ID = 0x844, TX_HI = 0x845,
-    TX_LO = 0x846, TX_STAT = 0x847, ENDPOINT = 0x848, BSE = 0
+    TX_LO = 0x846, TX_STAT = 0x847, ENDPOINT = 0x848, BSE = 0, BWE = 1
 };
 static uint64_t reply[ENDPOINT + 1];
 struct access_record { char kind; unsigned reg; uint64_t value; };
@@ -31,6 +31,9 @@ static inline void linx_msgb_io_write(unsigned reg, uint64_t value) {
 }
 static inline void linx_msgb_io_send(uint64_t control) {
     record('b', BSE, control);
+}
+static inline void linx_msgb_io_wait_event(void) {
+    record('e', BWE, 0);
 }
 static inline void linx_msgb_io_stage(unsigned index, uint64_t value) {
     assert(index < 10);
@@ -214,6 +217,27 @@ static void test_ack_release(void) {
     assert(!seen('r', ACK_STAT) && !seen('w', ACK));
     reply[STATE] = 5;
     assert(linx_msgb_release(claim) == LINX_MSGB_NO_CLAIM);
+
+    /* Final unacknowledged claim (2^48 - 1) returns EXHAUSTED and stays owned. */
+    claim.token = (UINT64_C(1) << 48) | UINT64_C(0xffffffffffff);
+    reply[STATE] = 0x110b; /* owned, !acked, count=1, EXHAUSTED */
+    reply[CONTROL] = (UINT64_C(1) << 32) | claim.endpoint;
+    reply[TOKEN] = claim.token;
+    reply[DATA1] = UINT64_C(0x55aa1234);
+    used = 0;
+    assert(linx_msgb_release(claim) == LINX_MSGB_EXHAUSTED);
+    linx_msgb_message retained;
+    assert(linx_msgb_read_claim(&retained) == LINX_MSGB_OK);
+    assert(!retained.acked && retained.count == 1 && retained.words[0] == reply[DATA1]);
+    reply[ACK_STAT] = 0x101;
+    reply[ACK_ID] = claim.token;
+    assert(linx_msgb_ack(retained.claim) == LINX_MSGB_OK);
+    reply[STATE] = 1;
+    assert(linx_msgb_release(retained.claim) == LINX_MSGB_OK);
+
+    used = 0;
+    linx_msgb_wait_event();
+    assert(used == 1 && seen('e', BWE) == 1);
 }
 
 int main(void) {

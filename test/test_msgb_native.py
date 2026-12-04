@@ -19,17 +19,33 @@ int claim_probe(linx_msgb_message *message) { return linx_msgb_try_claim(message
 int recover_probe(linx_msgb_message *message) { return linx_msgb_read_claim(message); }
 int ack_probe(linx_msgb_claim claim) { return linx_msgb_ack(claim); }
 int release_probe(linx_msgb_claim claim) { return linx_msgb_release(claim); }
+void wait_probe(void) { linx_msgb_wait_event(); }
 """
 
 
 TYPED_PROBE = r"""
 #include <common/pto_message.hpp>
 
-struct Message { unsigned char bytes[PAYLOAD_BYTES]; };
+struct PlainMessage { unsigned char bytes[PAYLOAD_BYTES]; };
+struct TaggedMessage {
+    static constexpr uint8_t kMsgTag = 7;
+    uint8_t tag;
+    unsigned char bytes[PAYLOAD_BYTES - 1];
+};
 
-extern "C" void kernel(uint32_t destination, const Message &out, Message &in) {
+extern "C" void kernel(uint32_t destination, const PlainMessage &out,
+                       PlainMessage &in, const TaggedMessage &tout,
+                       TaggedMessage &tin) {
     (void)pto::PTOSendMessage(destination, out);
     (void)pto::PTORecvMessage(in);
+    (void)pto::PTORecvMessage(in, [](const PlainMessage &m) {
+        return m.bytes[0] != 0;
+    });
+    (void)pto::PTOSendMessageWait(destination, tout);
+    (void)pto::PTORecvMessageWait(tin);
+    (void)pto::PTORecvMessageWait(in, [](const PlainMessage &m) {
+        return m.bytes[0] == 1;
+    }, pto::MsgWaitPolicy::Spin);
 }
 """
 
@@ -87,6 +103,7 @@ class MsgbNativeTest(unittest.TestCase):
             r"^\s*[0-9a-f]+:\s+([0-9a-f]+)\s+", listing, re.MULTILINE)]
         reads, writes = set(), set()
         sends = 0
+        waits = 0
         for index, word in enumerate(instructions):
             if word & 0x000ff07f == 0x0000003b:       # SSRGET
                 reads.add(word >> 20)
@@ -97,6 +114,10 @@ class MsgbNativeTest(unittest.TestCase):
             elif word & 0xfff07fff == 0x0000002b:     # BSE
                 sends += 1
                 selector = (word >> 15) & 0x1f
+            elif word & 0xfff07fff == 0x0010002b:     # BWE
+                waits += 1
+                selector = (word >> 15) & 0x1f
+                self.assertEqual(selector, 0)         # zero
             else:
                 continue
             # T/U selectors 24..31 are block-local. Each operand crosses
@@ -114,6 +135,7 @@ class MsgbNativeTest(unittest.TestCase):
         required_writes = required_data | {0x83b, 0x841, 0x842}
         self.assertTrue(required_writes <= writes <= data | {0x83b, 0x841, 0x842})
         self.assertGreater(sends, 0)
+        self.assertGreater(waits, 0)
 
 
 if __name__ == "__main__":

@@ -74,19 +74,11 @@ template <class T> static void capture(volatile uint8_t *slot, const T &value) {
 }
 
 template <class T> static linx_msgb_result receive(T &object) {
-    linx_msgb_result status;
-    do {
-        status = pto::PTORecvMessage(object);
-    } while (status == LINX_MSGB_EMPTY);
-    return status;
+    return pto::PTORecvMessageWait(object, pto::MsgWaitPolicy::Spin);
 }
 
 template <class T> static linx_msgb_result send(uint32_t endpoint, const T &object) {
-    linx_msgb_result status;
-    do {
-        status = pto::PTOSendMessage(endpoint, object);
-    } while (status == LINX_MSGB_BUSY);
-    return status;
+    return pto::PTOSendMessageWait(endpoint, object);
 }
 
 static linx_msgb_result requester(const Route &route) {
