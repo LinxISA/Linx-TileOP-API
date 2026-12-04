@@ -49,6 +49,10 @@ jobs:
           python3 test/test_macro_coverage.py
           python3 test/test_pr_gate_cache_order.py
 
+      - name: Check paired GQM API routing
+        working-directory: tileop-api
+        run: python3 test/test_gqm_pair_api.py -v
+
       - name: Show resolved source revisions
         run: |
           echo "TileOP candidate SHA: $(git -C tileop-api rev-parse HEAD)"

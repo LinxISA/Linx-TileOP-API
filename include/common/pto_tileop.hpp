@@ -14,6 +14,9 @@
 #ifdef __linx
 #include "common/pto_tile_region_inline_asm.hpp"
 #include "common/pto_predicate.hpp"
+#ifdef __linx_gqm_pair
+#include "common/pto_gqm.hpp"
+#endif
 #endif
 
 // Returns the current PE ID (0..3).
