@@ -52,11 +52,9 @@ class PredicateAdaptersTest(unittest.TestCase):
         return subprocess.run(self.flags + list(arguments) + [str(source)],
                               text=True, capture_output=True)
 
-    def test_object_and_execution_mask(self):
+    def test_object_and_scatter_mask(self):
         body = '''auto active = predicate::compare_scalar<CmpMode::GE>(values, threshold);
-predicate::scatter(destination, offsets, values, active);
-predicate::atomic_add(destination, offsets, values, active);
-predicate::atomic_add<true>(destination, offsets, values, active);'''
+predicate::scatter(destination, offsets, values, active);'''
         objdump = CXX.parent / "llvm-objdump"
         for dtype in ("uint32_t", "int32_t", "float"):
             for columns in (4, 8):
@@ -69,13 +67,12 @@ predicate::atomic_add<true>(destination, offsets, values, active);'''
                         str(objdump), "-d", "--no-show-raw-insn",
                         "--disassembler-options=no-tile-macros", str(obj),
                     ], text=True)
-                    self.assertEqual(text.count("ExecMaskPresent"), 2, text)
-                    self.assertEqual(text.count("MSCATTER.ADD"), 2, text)
+                    self.assertNotIn("ExecMaskPresent", text)
+                    self.assertNotIn("MSCATTER.ADD", text)
                     self.assertEqual(text.count("MSCATTER.MASK"), 1, text)
                     self.assertNotIn("TCVT", text)
                     self.assertNotIn("TLOAD, S64", text)
                     self.assertIn("ND2M32", text)
-                    self.assertIn("nosat, 1, 0", text)
 
     def test_atomic_tstore_execution_and_pe_masks(self):
         body = '''auto active = predicate::compare_scalar<CmpMode::GE>(values, threshold);
@@ -147,10 +144,19 @@ predicate::scatter(destination, wrong, values, active);''', "-fsyntax-only")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("valid shape must match", result.stderr)
 
-    def test_builtin_wrong_arity(self):
-        result = self.compile("ew_mscatter_add_predicate(1);", "-fsyntax-only")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("10", result.stderr)
+    def test_retired_atomic_adapters(self):
+        setup = "auto active = predicate::compare_scalar<CmpMode::GE>(values, threshold);\n"
+        for call in (
+            "predicate::atomic_add(destination, offsets, values, active);",
+            "predicate::atomic_add<true>(destination, offsets, values, active);",
+            "predicate::atomic_add(destination, offsets, values, active, IndexedByteRange{0,0});",
+            "predicate::atomic_add<true>(destination, offsets, values, active, IndexedByteRange{0,0});",
+        ):
+            with self.subTest(call=call):
+                result = self.compile(setup + call, "-fsyntax-only")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("atomic_add", result.stderr)
+                self.assertIn("no member named", result.stderr)
 
     def test_logical_selection_and_memory(self):
         body = '''auto first = predicate::compare_scalar<CmpMode::GE>(values, threshold);
@@ -161,8 +167,7 @@ auto different = predicate::logical_xor(both, either);
 static_assert(std::is_same_v<typename decltype(both)::BasisTile::DType, uint8_t>);
 predicate::select(values, different, values, values);
 predicate::select_scalar(values, both, values, threshold);
-predicate::scatter(destination, offsets, values, either);
-predicate::atomic_add(destination, offsets, values, different);'''
+predicate::scatter(destination, offsets, values, either);'''
         obj = self.output / "logical.o"
         result = self.compile(body, "-c", "-o", str(obj))
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -170,7 +175,7 @@ predicate::atomic_add(destination, offsets, values, different);'''
             str(CXX.parent / "llvm-objdump"), "-d",
             "--disassembler-options=no-tile-macros", str(obj)], text=True)
         for operation in ("TAND", "TOR", "TXOR", "TSEL", "TSELS",
-                          "MSCATTER.MASK", "MSCATTER.ADD"):
+                          "MSCATTER.MASK"):
             self.assertIn(operation, text)
         self.assertNotIn("TCVT", text)
 

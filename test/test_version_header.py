@@ -22,8 +22,8 @@ class TileOpApiVersionHeaderTest(unittest.TestCase):
         self.assertIn('#define PTO_TILEOP_API_HAS_SHARED_ND_TO_CUBE 1', header)
         self.assertIn('#define PTO_TILEOP_API_HAS_TEXPDIF 1', header)
         self.assertIn('#define PTO_TILEOP_API_HAS_ELEMENT_TILE 1', header)
-        self.assertIn('#define PTO_TILEOP_API_HAS_ELEMENT_VIEW_METADATA 1', header)
-        self.assertIn('#define PTO_TILEOP_API_HAS_TYPED_ELEMENT_VIEWS 1', header)
+        self.assertNotIn('#define PTO_TILEOP_API_HAS_ELEMENT_VIEW_METADATA 1', header)
+        self.assertNotIn('#define PTO_TILEOP_API_HAS_TYPED_ELEMENT_VIEWS 1', header)
         self.assertIn(
             '#define PTO_TILEOP_API_HAS_TILE_ARRAY_PARTICIPANT_MASK 1', header
         )
@@ -83,8 +83,8 @@ class TileOpApiVersionHeaderTest(unittest.TestCase):
             self.assertIn('#define PTO_TILEOP_API_HAS_SHARED_ND_TO_CUBE 1', installed)
             self.assertIn('#define PTO_TILEOP_API_HAS_TEXPDIF 1', installed)
             self.assertIn('#define PTO_TILEOP_API_HAS_ELEMENT_TILE 1', installed)
-            self.assertIn('#define PTO_TILEOP_API_HAS_ELEMENT_VIEW_METADATA 1', installed)
-            self.assertIn('#define PTO_TILEOP_API_HAS_TYPED_ELEMENT_VIEWS 1', installed)
+            self.assertNotIn('#define PTO_TILEOP_API_HAS_ELEMENT_VIEW_METADATA 1', installed)
+            self.assertNotIn('#define PTO_TILEOP_API_HAS_TYPED_ELEMENT_VIEWS 1', installed)
             self.assertIn(
                 '#define PTO_TILEOP_API_HAS_TILE_ARRAY_PARTICIPANT_MASK 1',
                 installed,

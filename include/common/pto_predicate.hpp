@@ -107,15 +107,6 @@ template <typename Basis> class Predicate {
   friend __attribute__((always_inline)) inline void
   scatter(Global &, const Index &, const Value &, const Predicate<Source> &,
           IndexedByteRange);
-  template <bool Invert, typename Source, typename Index, typename Value,
-            typename Global>
-  friend __attribute__((always_inline)) inline void
-  atomic_add(Global &, const Index &, const Value &, const Predicate<Source> &);
-  template <bool Invert, typename Source, typename Index, typename Value,
-            typename Global>
-  friend __attribute__((always_inline)) inline void
-  atomic_add(Global &, const Index &, const Value &, const Predicate<Source> &,
-             IndexedByteRange);
   template <typename Source>
   friend __attribute__((always_inline)) inline decltype(auto)
   detail::atomic_tstore_carrier(const Predicate<Source> &);
@@ -260,36 +251,9 @@ scatter(Global &destination, const Index &offsets, const Value &values,
       : "memory");
 }
 
-template <bool Invert = false, typename Basis, typename Index, typename Value,
-          typename Global>
-__attribute__((always_inline)) inline void
-atomic_add(Global &destination, const Index &offsets, const Value &values,
-           const Predicate<Basis> &active) {
-  validate_consumer<Basis, Index, Value>();
-  static_assert(std::is_same_v<typename Global::DType, typename Value::DType>,
-                "Predicate destination element type must match values");
-  ew_mscatter_add_predicate(
-      Basis::ValidRow, Basis::ValidCol, Value::Cols,
-      type_traits<typename Value::DType>::TypeCode,
-      Basis::BFractal == BLayout::CubeM16 ? 31 : 29, destination.data(),
-      values.data(), offsets.data(), active.Carrier, Invert);
-}
-
-template <bool Invert = false, typename Basis, typename Index, typename Value,
-          typename Global>
-__attribute__((always_inline)) inline void
-atomic_add(Global &destination, const Index &offsets, const Value &values,
-           const Predicate<Basis> &active, IndexedByteRange range) {
-  pto::detail::require_indexed_range_compiler<Basis>();
-  validate_consumer<Basis, Index, Value>();
-  static_assert(std::is_same_v<typename Global::DType, typename Value::DType>,
-                "Predicate destination element type must match values");
-  ew_mscatter_add_predicate_range(
-      Basis::ValidRow, Basis::ValidCol, Value::Cols,
-      type_traits<typename Value::DType>::TypeCode,
-      Basis::BFractal == BLayout::CubeM16 ? 31 : 29, destination.data(),
-      values.data(), offsets.data(), active.Carrier, Invert, range.min, range.max);
-}
+// The experimental atomic_add adapters and their ew_* compiler dependency
+// are retired. The public MSCATTER_ADD ExecutionMask interface is designed
+// separately in LinxISA/Linx-TileOP-API#353.
 
 template <typename Basis, typename Value>
 constexpr void validate_selection() {

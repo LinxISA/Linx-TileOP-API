@@ -74,18 +74,4 @@ using Column = Tile<Location::Right,float,16,16,BLayout::ColMajor>;
 void reject_column(Column &a, const Column &b) { TMOV(a,b); }
 #endif
 
-#ifdef PTO_DENSE_ENABLE_ELEMENT_VIEWS
-#ifndef PTO_DENSE_DISABLE_F16_VIEW
-void f16_element_view(ElementTile<__half, 64> &tile) {
-  auto &elements = TPARTELEMENT(tile);
-  elements[0] = elements[1];
-}
-#endif
-
-#ifndef PTO_DENSE_DISABLE_U16_VIEW
-void u16_element_view(ElementTile<uint16_t, 64> &tile) {
-  auto &elements = TPARTELEMENT(tile);
-  elements[0] = elements[1];
-}
-#endif
-#endif
+// Retired TPARTELEMENT diagnostics are covered by test_element_regions_removed.py.

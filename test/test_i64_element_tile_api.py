@@ -77,7 +77,7 @@ static_assert(!U64Leaf::CubePhysicalCellRangeComplete(0,1));
 static_assert(!U64Leaf::CubePhysicalCellRangeComplete(1,2));
 static_assert(is_element_tile_v<U64Leaf> && is_element_tile_v<S64Leaf>);
 template<class T> concept HasElements=requires(T& tile){TPARTELEMENT(tile);};
-static_assert(HasElements<U64Leaf> && HasElements<S64Leaf>);
+static_assert(!HasElements<U64Leaf> && !HasElements<S64Leaf>);
 
 using ExistingN8=CubeTileN8<uint64_t,2,8>;
 static_assert(ExistingN8::CubeCellRows==2);
@@ -111,8 +111,8 @@ int main(){
   }
   U64Leaf u;
   S64Leaf s;
-  auto &uv=TPARTELEMENT(u);
-  auto &sv=TPARTELEMENT(s);
+  auto &uv=u.data();
+  auto &sv=s.data();
   uv[0]=edge[1];
   sv[0]=std::bit_cast<int64_t>(edge[1]);
   assert(uv[0]==edge[1]);
@@ -183,14 +183,6 @@ int main() {
   (void)bad;
 }
 ''', accepts=False)
-
-    def test_exact_view_annotations(self):
-        header = (ROOT / "include/common/pto_tile_region.hpp").read_text()
-        for marker in (
-            "pto.element.view:v1;dtype=s64;rows=32;cols=1;layout=cube_m32",
-            "pto.element.view:v1;dtype=u64;rows=32;cols=1;layout=cube_m32",
-        ):
-            self.assertIn(f'annotate("{marker}")', header)
 
     def test_fp64_element_profile_rejected(self):
         self.compile("pto::ElementTile<double,32> value;", accepts=False)

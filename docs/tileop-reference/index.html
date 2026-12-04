@@ -1261,12 +1261,6 @@ fragment。</td>
 <td>借用 parent；用 <code>size()</code>、<code>part(index)</code> 和
 <code>valid_size(index)</code> 获取分片和各片的有效长度。</td>
 </tr>
-<tr class="odd">
-<td><code>TPARTELEMENT</code></td>
-<td><code>TPARTELEMENT(part)</code></td>
-<td>返回逻辑元素引用。使用已支持的 logical32 或 logical64 part
-类型。</td>
-</tr>
 <tr class="even">
 <td><code>TREDUCEPREFIXVIEW&lt;ViewTile&gt;</code></td>
 <td>借用 CUBE 行归约结果的第一个 CELL。</td>
@@ -1322,10 +1316,8 @@ TLSU 重载仍只绑定 GM base。</td>
 </tr>
 <tr class="odd">
 <td><code>ElementTile&lt;T, Elements&gt;</code></td>
-<td>和 <code>TPARTVIEW</code>、<code>TPARTELEMENT</code>
-配合提供逻辑元素接口。</td>
-<td>C++ 存储 profile、编译器对 <code>element for</code> 的
-lowering、目标执行支持分别确认。</td>
+<td>定义逻辑 Tile 存储形状，可与 <code>TPARTVIEW</code> 配合使用。</td>
+<td>对分片执行显式 Tile 操作。</td>
 </tr>
 </tbody>
 </table></div>
