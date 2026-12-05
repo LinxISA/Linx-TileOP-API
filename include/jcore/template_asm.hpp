@@ -13,6 +13,15 @@
 
 using namespace pto;
 
+namespace pto::detail {
+template <typename Index>
+inline constexpr bool memory_index_type_legal_v =
+    type_traits<typename Index::DType>::TypeCode == __type_int32 ||
+    type_traits<typename Index::DType>::TypeCode == __type_uint32 ||
+    type_traits<typename Index::DType>::TypeCode == __type_int64 ||
+    type_traits<typename Index::DType>::TypeCode == __type_uint64;
+} // namespace pto::detail
+
 namespace pto::predicate {
 template <typename Basis> class Predicate;
 namespace detail {
@@ -957,6 +966,8 @@ template <typename tile_shape_out, typename tile_shape_offset, typename gm_shape
           TmaPadValue Pad = TmaPadValue::Null>
 inline void MGATHER(tile_shape_out &dst, const gm_shape &src,
                     const tile_shape_offset &offset) {
+  static_assert(pto::detail::memory_index_type_legal_v<tile_shape_offset>,
+                "Indexed memory offsets must use S32/U32/S64/U64 byte displacements");
   // PTO 0.58.7: offset lanes are explicit byte displacements from base.
   static_assert(tile_shape_offset::ValidCol <= tile_shape_offset::Cols, "");
   static_assert(tile_type_traits<typename tile_shape_out::TileDType>::IsValidActiveSize,
@@ -1047,6 +1058,8 @@ asm volatile(
 template <typename tile_shape_in, typename tile_shape_offset, typename gm_shape>
 inline void MSCATTER(gm_shape &dst, const tile_shape_in &src,
                      const tile_shape_offset &offset) {
+  static_assert(pto::detail::memory_index_type_legal_v<tile_shape_offset>,
+                "Indexed memory offsets must use S32/U32/S64/U64 byte displacements");
   // PTO 0.58.7: offset lanes are explicit byte displacements from base.
   static_assert(tile_shape_offset::ValidCol <= tile_shape_offset::Cols, "");
   static_assert(tile_type_traits<typename tile_shape_in::TileDType>::IsValidActiveSize,
@@ -1316,6 +1329,8 @@ template <typename tile_shape_out, typename tile_shape_offset, typename gm_shape
 inline void MGATHER(tile_shape_out &dst, const gm_shape &src,
                     const tile_shape_offset &offset, IndexedByteRange range) {
   pto::detail::require_indexed_range_compiler<decltype(offset)>();
+  static_assert(pto::detail::memory_index_type_legal_v<tile_shape_offset>,
+                "Indexed memory offsets must use S32/U32/S64/U64 byte displacements");
   // PTO 0.58.7: offset lanes are explicit byte displacements from base.
   static_assert(tile_shape_offset::ValidCol <= tile_shape_offset::Cols, "");
   static_assert(tile_type_traits<typename tile_shape_out::TileDType>::IsValidActiveSize,
@@ -1411,6 +1426,8 @@ template <typename tile_shape_in, typename tile_shape_offset, typename gm_shape>
 inline void MSCATTER(gm_shape &dst, const tile_shape_in &src,
                      const tile_shape_offset &offset, IndexedByteRange range) {
   pto::detail::require_indexed_range_compiler<decltype(offset)>();
+  static_assert(pto::detail::memory_index_type_legal_v<tile_shape_offset>,
+                "Indexed memory offsets must use S32/U32/S64/U64 byte displacements");
   // PTO 0.58.7: offset lanes are explicit byte displacements from base.
   static_assert(tile_shape_offset::ValidCol <= tile_shape_offset::Cols, "");
   static_assert(tile_type_traits<typename tile_shape_in::TileDType>::IsValidActiveSize,
